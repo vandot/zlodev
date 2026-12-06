@@ -160,7 +160,9 @@ pub const Summary = struct {
 
 var mutex: std.Io.Mutex = .init;
 var entries: [max_entries]*Entry = undefined;
-var entries_backing: [max_entries]Entry = @splat(Entry{});
+// All-zero so the ring (~34 MB) lands in .bss, not in the binary. The default
+// route_index (0xff) would break that; push overwrites the whole slot anyway.
+var entries_backing: [max_entries]Entry = @splat(Entry{ .route_index = 0 });
 var count: usize = 0;
 var live_count: usize = 0;
 var write_pos: usize = 0;

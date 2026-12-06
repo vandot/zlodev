@@ -4,7 +4,7 @@
 
 zlodev = local reverse proxy w/ TLS termination, custom DNS, terminal UI. Sits between browser and local dev server. Gives HTTPS w/ auto-generated certs at `https://dev.lo`, plus TUI for inspect/intercept/replay HTTP traffic. Domain hardcoded to `dev.lo`. No custom domains or TLDs.
 
-Zig 0.17.0. BoringSSL (compiled from source) for TLS, libvaxis for TUI.
+Zig 0.17 (CI and releases use 0.17.1, minimum 0.17.0). BoringSSL (compiled from source) for TLS, libvaxis for TUI.
 
 ## Build & test
 
@@ -125,6 +125,7 @@ share_probe.zig   End-to-end check of the share URL (A lookup at 1.1.1.1, then 1
 - Proxy-made errors go through `failRequest` (reason as body, entry w/ `error_msg`, or `finishFailed` for held entries; TUI shows `502!`). `--timeout` (`upstream_timeout_s`) = connect (`compat.tcpConnectTimeout`) + response-head deadline → 504; upstream reads go through `UpstreamReader` (poll + shutdown check; TLS upstream sockets non-blocking after handshake, `WouldBlock` → re-poll), body relay has no deadline (SSE/long poll safe).
 - Proxy-owned headers (`proxy_owned_headers`): client `Accept-Encoding`, `Cache-Control`, `X-Forwarded-*`, `X-Real-IP` dropped; `writeProxyHeaders` emits its own (XFF appends `client_xff`, `Accept-Encoding: identity`). Port-80 redirect host via `http_wire.sameSiteHost`.
 - Release (`release.yml`, on `v*` tag): matrix builds 5 targets in parallel (linux amd64/arm64, macos arm64/amd64, windows amd64) → `zlodev-<os>-<arch>` archives; release job builds deb/rpm/Arch from the Linux tarballs with `nfpm` (`packaging/nfpm.yaml`, binary at `build/zlodev`, `postinstall.sh` runs `setcap`), `SHA256SUMS` + attestation over `zlodev*`; `publish` job renders `packaging/zlodev.rb.in` → `vandot/homebrew-tap` and `zlodev.json.in` → `vandot/scoop-bucket` via `packaging/render.sh` (needs `TAP_GITHUB_TOKEN` secret). Asset names are relied on by `install.sh`.
+- Zig deps not covered by Dependabot; bump by hand w/ `zig fetch --save=<name> git+<url>#<commit>`. For BoringSSL, also refresh `crypto_sources`/`ssl_sources` in `build.zig` from its `gen/sources.json` (`crypto` + `bcm`, `ssl` `srcs`); `err_data.cc` comes pre-generated from `gen/crypto`.
 - Temp files for sudo: `sys.writeTmpFile` (random name, exclusive, 0600) + `sudo install -m 644` + `sys.removeTmpFile`. Log: `<sys.dataDir>/zlodev.log`, rotated at 1 MB on open. CLI value flags take `--flag=value` or `--flag value` (`cli.matchFlag`); unknown args exit 1.
 - `forwardResponseFromEntry` emits recomputed `Content-Length`, even for zero-length bodies, except for bodiless responses (HEAD/1xx/204/304).
 - Responses to HEAD and 1xx/204/304 never carry body (`http_wire.responseHasBody`): proxy reads no body, keeps connection alive, forwards upstream headers unchanged (HEAD keeps `Content-Length`). `readResponseHead` skips interim 1xx heads (100 Continue, 103 Early Hints), returns 101 as final. Proxy tests needing full `handleConnection` path use `ProxyHarness` + `FakeUpstream`.
