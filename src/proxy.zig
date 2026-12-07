@@ -8,6 +8,7 @@ const hold = @import("hold.zig");
 const http_wire = @import("http_wire.zig");
 const shutdown = @import("shutdown.zig");
 const compat = @import("compat.zig");
+const client_tls = @import("client_tls.zig");
 const rt = @import("rt.zig");
 const share = @import("share.zig");
 const win32 = @import("win32.zig");
@@ -208,83 +209,29 @@ fn deadlineAfter(timeout_s: u32) i64 {
     return if (timeout_s == 0) 0 else rt.milliTimestamp() + @as(i64, timeout_s) * 1000;
 }
 
-/// Root bundles tried after BoringSSL's defaults (`/etc/ssl/cert.pem`, `/etc/ssl/certs`,
-/// `SSL_CERT_FILE`/`SSL_CERT_DIR`). The first that loads wins.
-const root_bundles = [_][:0]const u8{
-    "/etc/ssl/cert.pem", // macOS, Alpine, Arch
-    "/etc/ssl/certs/ca-certificates.crt", // Debian, Ubuntu
-    "/etc/pki/tls/certs/ca-bundle.crt", // Fedora, RHEL
-    "/etc/ssl/ca-bundle.pem", // openSUSE
-};
-
-/// Load the OS trust store into `ctx` for verifying external upstreams. BoringSSL
-/// built from source doesn't know the platform stores, so macOS and Linux load a
-/// PEM bundle and Windows copies the system ROOT store. False if nothing loaded.
-pub fn loadSystemRoots(ctx: *ssl_c.SSL_CTX) bool {
-    defer ssl_c.ERR_clear_error();
-    if (builtin.os.tag == .windows) return loadWindowsRoots(ctx) > 0;
-    _ = ssl_c.SSL_CTX_set_default_verify_paths(ctx);
-    if (compat.getenv("SSL_CERT_FILE") != null or compat.getenv("SSL_CERT_DIR") != null) return true;
-    for (root_bundles) |path| {
-        if (ssl_c.SSL_CTX_load_verify_locations(ctx, path.ptr, null) == 1) return true;
-    }
-    return false;
-}
-
-fn loadWindowsRoots(ctx: *ssl_c.SSL_CTX) usize {
-    const store = ssl_c.SSL_CTX_get_cert_store(ctx);
-    const sys_store = win32.CertOpenSystemStoreW(0, std.unicode.utf8ToUtf16LeStringLiteral("ROOT")) orelse return 0;
-    defer _ = win32.CertCloseStore(sys_store, 0);
-    var added: usize = 0;
-    // CertEnumCertificatesInStore frees the previous context on each call.
-    var prev: ?*const win32.CERT_CONTEXT = null;
-    while (win32.CertEnumCertificatesInStore(sys_store, prev)) |cc| : (prev = cc) {
-        var der: [*c]const u8 = cc.pbCertEncoded;
-        const x509 = ssl_c.d2i_X509(null, &der, @intCast(cc.cbCertEncoded)) orelse continue;
-        defer ssl_c.X509_free(x509);
-        if (ssl_c.X509_STORE_add_cert(store, x509) == 1) added += 1;
-    }
-    return added;
-}
-
 /// Create a TLS client context for connecting to external upstreams. Verifies the
 /// upstream's certificate against the OS trust store unless `insecure`
 /// (`--insecure-upstream`).
 fn createClientSslCtx(insecure: bool) ?*ssl_c.SSL_CTX {
-    const ctx = ssl_c.SSL_CTX_new(ssl_c.TLS_client_method()) orelse return null;
-    if (insecure) {
-        ssl_c.SSL_CTX_set_verify(ctx, ssl_c.SSL_VERIFY_NONE, null);
-    } else {
-        ssl_c.SSL_CTX_set_verify(ctx, ssl_c.SSL_VERIFY_PEER, null);
-        if (!loadSystemRoots(ctx)) {
-            log.err("component=proxy op=client_ssl error=no_trusted_roots hint=set SSL_CERT_FILE or use --insecure-upstream", .{});
-        }
+    const client = client_tls.createContext(if (insecure) .disabled else .system_roots) orelse return null;
+    if (client.missing_system_roots) {
+        log.err("component=proxy op=client_ssl error=no_trusted_roots hint=set SSL_CERT_FILE or use --insecure-upstream", .{});
     }
-    _ = ssl_c.SSL_CTX_set_mode(ctx, ssl_c.SSL_MODE_AUTO_RETRY);
-    return ctx;
+    _ = ssl_c.SSL_CTX_set_mode(client.ctx, ssl_c.SSL_MODE_AUTO_RETRY);
+    return client.ctx;
 }
 
 /// TLS-wrap a connected upstream socket: SNI plus verification against `host`
 /// (DNS name or IP literal). A rejected certificate is `UpstreamCertUntrusted`, so
 /// the client gets a 502 that names the fix.
 pub fn upstreamHandshake(cctx: *ssl_c.SSL_CTX, sock: compat.socket_t, host: []const u8, conn_id: u64) !*ssl_c.SSL {
-    const us = ssl_c.SSL_new(cctx) orelse {
-        log.err("component=proxy conn={d} op=upstream_ssl_new error=alloc_failed", .{conn_id});
+    const us = client_tls.createSession(cctx, sock, host) catch |err| {
+        if (err == error.AllocationFailed) {
+            log.err("component=proxy conn={d} op=upstream_ssl_new error=alloc_failed", .{conn_id});
+        }
         return error.UpstreamUnavailable;
     };
     errdefer ssl_c.SSL_free(us);
-    _ = ssl_c.SSL_set_fd(us, compat.socketToFd(sock));
-
-    var host_buf: [256]u8 = undefined;
-    const host_z = std.fmt.bufPrintSentinel(&host_buf, "{s}", .{host}, 0) catch return error.UpstreamUnavailable;
-    const is_ip = if (std.Io.net.IpAddress.parse(host, 0)) |_| true else |_| false;
-    if (is_ip) {
-        // SNI must not carry an IP literal; match the cert's IP SAN instead.
-        if (ssl_c.X509_VERIFY_PARAM_set1_ip_asc(ssl_c.SSL_get0_param(us), host_z.ptr) != 1) return error.UpstreamUnavailable;
-    } else {
-        _ = ssl_c.SSL_set_tlsext_host_name(us, host_z.ptr);
-        if (ssl_c.SSL_set1_host(us, host_z.ptr) != 1) return error.UpstreamUnavailable;
-    }
 
     if (ssl_c.SSL_connect(us) != 1) {
         const verify = ssl_c.SSL_get_verify_result(us);
@@ -2628,12 +2575,6 @@ test "upstream TLS rejects a trusted certificate issued for another host" {
     defer ssl_c.SSL_CTX_free(cctx);
     try testing.expectEqual(@as(c_int, 1), ssl_c.X509_STORE_add_cert(ssl_c.SSL_CTX_get_cert_store(cctx), srv.cert));
     try testing.expectError(error.UpstreamCertUntrusted, handshakeUpstream(18101, srv, cctx, "staging.example.com"));
-}
-
-test "loadSystemRoots finds the OS trust store" {
-    const ctx = ssl_c.SSL_CTX_new(ssl_c.TLS_client_method()) orelse return error.SslCtx;
-    defer ssl_c.SSL_CTX_free(ctx);
-    try testing.expect(loadSystemRoots(ctx));
 }
 
 test "relayWebSocket forwards an upstream TLS write larger than its read buffer at once" {

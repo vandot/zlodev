@@ -7,7 +7,7 @@
 const std = @import("std");
 const compat = @import("compat.zig");
 const http_wire = @import("http_wire.zig");
-const proxy = @import("proxy.zig");
+const client_tls = @import("client_tls.zig");
 const rt = @import("rt.zig");
 
 const ssl_c = @import("ssl_c");
@@ -245,13 +245,12 @@ pub const Client = struct {
 
     pub fn init() Client {
         _ = ssl_c.OPENSSL_init_ssl(0, null);
-        const ctx = ssl_c.SSL_CTX_new(ssl_c.TLS_client_method()) orelse return .{ .ctx = null, .tls_error = "no TLS context" };
-        ssl_c.SSL_CTX_set_verify(ctx, ssl_c.SSL_VERIFY_PEER, null);
-        if (!proxy.loadSystemRoots(ctx)) {
-            ssl_c.SSL_CTX_free(ctx);
+        const client = client_tls.createContext(.system_roots) orelse return .{ .ctx = null, .tls_error = "no TLS context" };
+        if (client.missing_system_roots) {
+            ssl_c.SSL_CTX_free(client.ctx);
             return .{ .ctx = null, .tls_error = "no trusted roots" };
         }
-        return .{ .ctx = ctx };
+        return .{ .ctx = client.ctx };
     }
 
     pub fn deinit(self: *Client) void {
@@ -315,15 +314,7 @@ pub const Client = struct {
     /// any, lands in `tls_error`.
     fn handshake(self: *Client, ctx: *ssl_c.SSL_CTX, sock: compat.socket_t, host: []const u8, deadline: i64, keep_going: KeepGoing) ?*ssl_c.SSL {
         self.tls_error = "";
-        var host_buf: [256]u8 = undefined;
-        const host_z = std.fmt.bufPrintSentinel(&host_buf, "{s}", .{host}, 0) catch return null;
-        const ssl = ssl_c.SSL_new(ctx) orelse return null;
-        _ = ssl_c.SSL_set_fd(ssl, compat.socketToFd(sock));
-        _ = ssl_c.SSL_set_tlsext_host_name(ssl, host_z.ptr);
-        if (ssl_c.SSL_set1_host(ssl, host_z.ptr) != 1) {
-            ssl_c.SSL_free(ssl);
-            return null;
-        }
+        const ssl = client_tls.createSession(ctx, sock, host) catch return null;
         while (true) {
             const r = ssl_c.SSL_connect(ssl);
             if (r == 1) return ssl;
