@@ -15,21 +15,31 @@ test "DNS-only startup rejects proxy options from the CLI and config file" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const cases = [_]struct { flag: []const u8, config: []const u8 }{
-        .{ .flag = "--bind=0.0.0.0", .config = "bind=0.0.0.0\n" },
-        .{ .flag = "--no-tui", .config = "no-tui\n" },
-        .{ .flag = "--max-body=10M", .config = "max-body=10M\n" },
-        .{ .flag = "--timeout=30", .config = "timeout=30\n" },
+    const cases = [_]struct { name: []const u8, value: []const u8 = "" }{
+        .{ .name = "port", .value = "=3000" },
+        .{ .name = "bind", .value = "=0.0.0.0" },
+        .{ .name = "no-tui" },
+        .{ .name = "max-body", .value = "=10M" },
+        .{ .name = "timeout", .value = "=30" },
+        .{ .name = "share" },
+        .{ .name = "command", .value = "=true" },
     };
     for (cases) |case| {
+        var flag_buf: [64]u8 = undefined;
+        var msg_buf: [128]u8 = undefined;
+        const flag = try std.fmt.bufPrint(&flag_buf, "--{s}{s}", .{ case.name, case.value });
+
         try tmp.dir.writeFile(testing.io, .{ .sub_path = ".zlodev", .data = "" });
-        try expectDnsOnlyConflict(tmp.dir, &.{ binary, "start", "--dns", case.flag });
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = ".zlodev", .data = case.config });
-        try expectDnsOnlyConflict(tmp.dir, &.{ binary, "start", "--dns" });
+        const cli_msg = try std.fmt.bufPrint(&msg_buf, "--dns cannot be combined with --{s}\n", .{case.name});
+        try expectDnsOnlyConflict(tmp.dir, &.{ binary, "start", "--dns", flag }, cli_msg);
+
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = ".zlodev", .data = flag[2..] });
+        const config_msg = try std.fmt.bufPrint(&msg_buf, "--dns cannot be combined with '{s}' from .zlodev\n", .{case.name});
+        try expectDnsOnlyConflict(tmp.dir, &.{ binary, "start", "--dns" }, config_msg);
     }
 }
 
-fn expectDnsOnlyConflict(cwd: std.Io.Dir, argv: []const []const u8) !void {
+fn expectDnsOnlyConflict(cwd: std.Io.Dir, argv: []const []const u8, message: []const u8) !void {
     const result = try std.process.run(testing.allocator, testing.io, .{
         .argv = argv,
         .cwd = .{ .dir = cwd },
@@ -38,7 +48,7 @@ fn expectDnsOnlyConflict(cwd: std.Io.Dir, argv: []const []const u8) !void {
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
-    try testing.expectEqualStrings("--dns cannot be combined with other start options\n", result.stderr);
+    try testing.expectEqualStrings(message, result.stderr);
 }
 
 fn runCmd(argv: []const []const u8) !std.process.Child.Term {

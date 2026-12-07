@@ -584,7 +584,7 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                 requests.toggleStar((st.selected() orelse return .none).id);
             }
             if (key.matches('d', .{}))
-                requests.dropOrDeleteEntry((st.selected() orelse return .none).id);
+                _ = requests.dropOrDeleteEntry((st.selected() orelse return .none).id);
             if (key.matches('c', .{})) {
                 const sel = st.selected() orelse return .none;
                 const msg: []const u8 = switch (st.effects.copyAsCurl(st.alloc, sel.id, st.domain)) {
@@ -677,7 +677,11 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
             } else if (key.matches('a', .{})) {
                 requests.acceptEntry(st.detail_id orelse return .none);
             } else if (key.matches('d', .{})) {
-                requests.dropOrDeleteEntry(st.detail_id orelse return .none);
+                if (requests.dropOrDeleteEntry(st.detail_id orelse return .none)) {
+                    // The cursor keeps its row, which now holds the next Entry.
+                    refreshFrame(st);
+                    if (st.selected()) |sel| st.setDetail(sel);
+                }
             } else if (key.matches('c', .{})) {
                 const msg: []const u8 = switch (st.effects.copyAsCurl(st.alloc, st.detail_id orelse return .none, st.domain)) {
                     .copied => "Copied as curl!",
@@ -2618,6 +2622,29 @@ test "tui: an evicted row cannot star the Entry that replaced it" {
     try std.testing.expect(!requests.copyById(st.detail_id.?, &entry));
     try std.testing.expect(!st.summaries[0].starred);
     try std.testing.expect(!st.summaries[st.summary_count - 1].starred);
+}
+
+test "tui: deleting in the detail view shows the next Entry, or the last one left" {
+    const sums = try testSummaries();
+    defer std.testing.allocator.free(sums);
+    var st = testState(sums);
+    requests.clearAll();
+    defer requests.clearAll();
+    st.req_autoscroll = false;
+    pushPath("/a");
+    pushPath("/b");
+    pushPath("/c");
+    refreshFrame(&st);
+    st.cursor = 1;
+    _ = handleKey(&st, nk(vaxis.Key.enter));
+
+    var entry: requests.Entry = undefined;
+    for ([_][]const u8{ "/c", "/a" }) |expected| {
+        _ = handleKey(&st, pk('d'));
+        try std.testing.expect(requests.copyById(st.detail_id.?, &entry));
+        try std.testing.expectEqualStrings(expected, entry.getPath());
+        try std.testing.expectEqualStrings(expected, st.selected().?.getPath());
+    }
 }
 
 test "tui: autoscroll follows new Entries when the ring is full" {

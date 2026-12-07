@@ -85,7 +85,7 @@ test "drop decision finalizes the ring entry" {
     const e = requests.Entry{ .timestamp = 1, .state = .intercepted, .resp_intercepted = true };
     const h = begin(&e, rt.milliTimestamp() - 5).?;
 
-    requests.dropOrDeleteEntry(h.id);
+    _ = requests.dropOrDeleteEntry(h.id);
     try testing.expectEqual(intercept.Decision.drop, h.awaitDecision());
     h.drop();
     try testing.expectEqual(@as(usize, 0), intercept.getPendingCount());
