@@ -562,6 +562,7 @@
       line-height: 1.6;
     }
     .feature code {
+      white-space: nowrap;
       background: #1a2233;
       padding: 1px 5px;
       border-radius: 3px;
@@ -618,15 +619,18 @@
     }
     .step-content .prompt { color: var(--accent); user-select: none; margin-right: 8px; }
     .step-content .comment { color: var(--text-dim); }
+    .step-note { margin-top: 12px; font-size: 13px; color: var(--text-muted); }
     .step-alt { margin: 24px 0 8px; font-size: 15px; }
     /* Lines up with the step text: 32px number + 20px gap */
-    .quickstart-result {
+    .quickstart-result, .quickstart-more {
       max-width: 580px;
       margin: 32px auto 0;
       padding-left: 52px;
       color: var(--text-muted);
       font-size: 15px;
     }
+    .quickstart-more { margin-top: 16px; font-size: 13px; }
+    .quickstart-more a, .compare-note a { color: var(--accent); }
     .quickstart-result code {
       background: #1a2233;
       padding: 3px 10px;
@@ -678,6 +682,7 @@
       line-height: 1.7;
     }
     .detail-card code {
+      white-space: nowrap;
       background: #1a2233;
       padding: 1px 5px;
       border-radius: 3px;
@@ -743,7 +748,7 @@
       }
       .step-content .prompt { margin-right: 4px; }
       .step { gap: 12px; }
-      .quickstart-result { padding-left: 44px; }
+      .quickstart-result, .quickstart-more { padding-left: 44px; }
       .quickstart { padding: 64px 0; }
       footer .container { flex-direction: column; gap: 16px; }
     }
@@ -757,7 +762,15 @@
     .compare-table th { color: var(--text-muted); font-weight: 500; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; }
     .compare-table th:nth-child(2) { color: var(--accent); }
     .compare-table td { color: var(--text); }
+    @media (max-width: 768px) {
+      .compare-table { font-size: 13px; }
+      .compare-table th { font-size: 11px; }
+      .compare-table th, .compare-table td { padding: 10px 4px; }
+      .compare-table th:first-child, .compare-table td:first-child { padding-left: 0; }
+    }
     .compare-table .cmp-yes { color: var(--green); font-weight: 700; }
+    .compare-note { margin-top: 20px; font-size: 13px; color: var(--text-muted); }
+    .compare-table th { text-transform: none; letter-spacing: 0; }
     .compare-table .cmp-no { color: var(--text-dim); }
   </style>
 </head>
@@ -784,7 +797,7 @@
   <div class="container">
     <div class="hero-badge reveal">
       <span class="dot"></span>
-      Built with Zig + BoringSSL
+      Free and open source for macOS, Linux and Windows
     </div>
     <h1 class="reveal"><span>HTTPS</span> for localhost,<br>with eyes on every request.</h1>
     <p class="reveal">Local reverse proxy with TLS termination, custom DNS, and a terminal UI for inspecting, intercepting, and replaying HTTP traffic. Launch and monitor your dev server in a split-pane alongside the request log.</p>
@@ -905,7 +918,7 @@
       <div class="feature reveal">
         <div class="feature-icon">/&rarr;</div>
         <h3>Multi-app routing</h3>
-        <p>Route by subdomain (<code>api.dev.lo</code>) or path prefix (<code>/api</code>) to local ports or external hosts. Color-coded in the TUI.</p>
+        <p>Route by subdomain (<code>api.dev.lo</code>) or path prefix (<code>/api</code>) to local ports or external hosts, for example <code>--route=api=3001</code>. Color-coded in the TUI.</p>
       </div>
       <div class="feature reveal">
         <div class="feature-icon">*.lo</div>
@@ -915,7 +928,7 @@
       <div class="feature reveal">
         <div class="feature-icon">&gt;_</div>
         <h3>Terminal UI</h3>
-        <p>Live request list with method, path, status, timing, and body size. Detail view for headers and body. Optional split-pane logs for your dev server output.</p>
+        <p>Live request list with method, path, status, timing, and body size. Detail view for headers and body.</p>
       </div>
       <div class="feature reveal">
         <div class="feature-icon">||</div>
@@ -954,8 +967,8 @@
       </div>
       <div class="feature reveal">
         <div class="feature-icon">:0</div>
-        <h3>Port auto-detect</h3>
-        <p>Reads <code>.env</code> and framework configs to find your dev server port. Zero config for most setups.</p>
+        <h3>Dev server launcher</h3>
+        <p>zlodev can start your dev server, show its logs below the requests, and restart it with <code>R</code>. If you run it yourself, zlodev finds the port from <code>.env</code> or your framework config.</p>
       </div>
     </div>
   </div>
@@ -991,7 +1004,7 @@
       </div>
       <div class="detail-card reveal">
         <h3>Mobile device testing</h3>
-        <p>Localhost exceptions don't apply when your phone hits your dev box over the local network. A valid cert on a real hostname avoids the certificate warning dead-end on iOS and Android.</p>
+        <p>Your phone can't use the <code>localhost</code> exception. Set up zlodev with <code>-l</code>, then open <code>http://yourhostname.local/ca</code> on the phone and follow the steps to trust your certificate. After that, its browser opens your app over HTTPS without warnings.</p>
       </div>
       <div class="detail-card reveal">
         <h3>API gateway parity</h3>
@@ -1013,7 +1026,7 @@
         <div class="step-content">
           <h3>Install</h3>
           <pre><span class="prompt">$</span>brew install vandot/tap/zlodev</pre>
-          <p style="font-size: 13px; color: var(--text-muted); margin-top: 12px;">Or use the <a href="https://github.com/vandot/zlodev#install-script" style="color: var(--accent);">install script</a>, <a href="https://github.com/vandot/zlodev#scoop-windows" style="color: var(--accent);">Scoop</a> on Windows, or the <code>.deb</code>, <code>.rpm</code> and Arch packages from <a href="https://github.com/vandot/zlodev/releases/latest" style="color: var(--accent);">GitHub Releases</a>. On Linux with Homebrew, run the <code>setcap</code> command it prints.</p>
+          <p class="step-note">Or use the <a href="https://github.com/vandot/zlodev#install-script" style="color: var(--accent);">install script</a>, <a href="https://github.com/vandot/zlodev#scoop-windows" style="color: var(--accent);">Scoop</a> on Windows, or the <code>.deb</code>, <code>.rpm</code> and Arch packages from <a href="https://github.com/vandot/zlodev/releases/latest" style="color: var(--accent);">GitHub Releases</a>. On Linux with Homebrew, run the <code>setcap</code> command it prints.</p>
         </div>
       </div>
       <div class="step reveal">
@@ -1021,6 +1034,7 @@
         <div class="step-content">
           <h3>Set up certificates and DNS</h3>
           <pre><span class="prompt">$</span>zlodev install</pre>
+          <p class="step-note">This adds a certificate authority to your system's trusted list, so it needs admin rights. It's created on your machine and limited to <code>dev.lo</code>, so it can't vouch for any other site. <code>zlodev uninstall</code> removes it, along with the DNS setup.</p>
         </div>
       </div>
       <div class="step reveal">
@@ -1028,7 +1042,7 @@
         <div class="step-content">
           <h3>Start zlodev with your dev server</h3>
           <pre><span class="prompt">$</span>zlodev start --command="npm run dev"</pre>
-          <p style="font-size: 13px; color: var(--text-muted); margin-top: 12px;">zlodev will start your dev server and show logs in a split-pane below the request list. Press <code>l</code> to toggle logs, <code>Tab</code> to switch focus, <code>j</code>/<code>k</code> to scroll, and <code>R</code> to restart.</p>
+          <p class="step-note">zlodev will start your dev server and show logs in a split-pane below the request list. Press <code>l</code> to toggle logs, <code>Tab</code> to switch focus, <code>j</code>/<code>k</code> to scroll, and <code>R</code> to restart.</p>
           <p class="step-alt">Already running your dev server? Start zlodev on its own:</p>
           <pre><span class="prompt">$</span>zlodev start</pre>
         </div>
@@ -1037,6 +1051,7 @@
     <p class="quickstart-result reveal">
       Your app is now at <code>https://dev.lo</code>
     </p>
+    <p class="quickstart-more reveal">To save your settings in a config file, run without the TUI, or change other options, see the <a href="https://github.com/vandot/zlodev#usage">README</a>.</p>
   </div>
 </section>
 
@@ -1069,71 +1084,11 @@
 
 <div class="divider"></div>
 
-<section class="details">
-  <div class="container">
-    <div class="section-label reveal">Development</div>
-    <h2 class="section-title reveal">Launch and monitor your dev server</h2>
-    <p class="section-subtitle reveal">Integrated dev server launcher with live logs in the terminal UI.</p>
-    <div class="details-grid">
-      <div class="detail-card reveal">
-        <h3>Integrated command runner</h3>
-        <p>Use <code>--command="npm run dev"</code> to let zlodev start your dev server. The process launches alongside the proxy and restarts when you press <code>R</code> in the logs pane.</p>
-      </div>
-      <div class="detail-card reveal">
-        <h3>Split-pane logs</h3>
-        <p>Server output appears in a bottom pane (press <code>l</code> to toggle). Switch focus between requests and logs with <code>Tab</code>, scroll with <code>j</code>/<code>k</code>, and toggle autoscroll with <code>s</code>.</p>
-      </div>
-      <div class="detail-card reveal">
-        <h3>Clean process management</h3>
-        <p>SIGTERM with graceful timeout, SIGKILL fallback on Unix. Job objects for clean termination on Windows. Logs continue after restart without losing history.</p>
-      </div>
-      <div class="detail-card reveal">
-        <h3>Config file integration</h3>
-        <p>Store the command in your <code>.zlodev</code> config file: <code>command=npm run dev</code>. One less CLI flag to remember.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<div class="divider"></div>
-
-<section class="details">
-  <div class="container">
-    <div class="section-label reveal">Configuration</div>
-    <h2 class="section-title reveal">Options</h2>
-    <div class="details-grid">
-      <div class="detail-card reveal">
-        <h3>Multi-app routing</h3>
-        <p>Use <code>--route=api=3001</code> for subdomain routing (<code>api.dev.lo</code>), <code>--route=/api=3001</code> for path routing, or <code>--route=api=staging.example.com</code> for external upstreams, whose certificates are verified (<code>--insecure-upstream</code> for a self-signed staging server). Mix and match, each route gets a distinct color in the TUI.</p>
-      </div>
-      <div class="detail-card reveal">
-        <h3>Local network / mDNS</h3>
-        <p>Use <code>-l</code> to bind to <code>.local</code> via mDNS. Access your dev server from mobile devices on the same network. Without <code>-l</code>, other devices are refused.</p>
-      </div>
-      <div class="detail-card reveal">
-        <h3>Config file</h3>
-        <p>Drop a <code>.zlodev</code> file in your project directory with port, routes, and options. No more repeating CLI flags. Use <code>-c=PATH</code> for a custom location.</p>
-      </div>
-      <div class="detail-card reveal">
-        <h3>Headless mode</h3>
-        <p>Run with <code>--no-tui</code> for script and CI usage. Logs go to stderr instead of the terminal UI.</p>
-      </div>      <div class="detail-card reveal">
-        <h3>Max body control</h3>
-        <p>Request bodies are forwarded in full up to <code>--max-body</code> (default 10M, supports K, M, G suffixes); larger ones get <code>413</code>. Responses stream through at any size. The TUI shows the first 32 KB of each body.</p>
-      </div>
-      <div class="detail-card reveal">
-        <h3>Cross-platform</h3>
-        <p>Works on macOS (Apple Silicon and Intel), Linux, and Windows. Written in Zig with BoringSSL for TLS. Single binary, installed with Homebrew, Scoop, Linux packages, or a script.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
 <section class="details" id="compare">
   <div class="container">
     <div class="section-label reveal">Comparison</div>
     <h2 class="section-title reveal">How zlodev compares</h2>
-    <p class="section-subtitle reveal">zlodev replaces multiple tools with a single binary. Here's how it stacks up.</p>
+    <p class="section-subtitle reveal">zlodev puts local HTTPS, a local domain and a traffic inspector in one tool.</p>
     <div class="compare-table-wrap reveal">
       <table class="compare-table">
         <thead>
@@ -1143,22 +1098,24 @@
             <th>mkcert</th>
             <th>Caddy</th>
             <th>ngrok</th>
+            <th>mitmproxy</th>
           </tr>
         </thead>
         <tbody>
-          <tr><td>Local HTTPS with auto-certs</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td></tr>
-          <tr><td>Custom local DNS (*.lo)</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td></tr>
-          <tr><td>Traffic inspector</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td></tr>
-          <tr><td>Request interception &amp; editing</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td></tr>
-          <tr><td>Launch &amp; monitor dev server</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td></tr>
-          <tr><td>Multi-app routing</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td></tr>
-          <tr><td>Single binary</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td></tr>
-          <tr><td>Free &amp; open source</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td></tr>
-          <tr><td>No account required</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td></tr>
-          <tr><td>Publicly accessible over internet</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td></tr>
+          <tr><td>HTTPS with automatic certificates</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td></tr>
+          <tr><td>Local domain set up for you (dev.lo)</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td></tr>
+          <tr><td>Traffic inspector</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td></tr>
+          <tr><td>Edit and replay requests</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td></tr>
+          <tr><td>Hold and edit live requests</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td></tr>
+          <tr><td>Route by path or subdomain</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td></tr>
+          <tr><td>Launch and monitor dev server</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td></tr>
+          <tr><td>Public URL</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td></tr>
+          <tr><td>Free and open source</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td></tr>
+          <tr><td>No account required</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-yes">&#10003;</td><td class="cmp-no">&#10007;</td><td class="cmp-yes">&#10003;</td></tr>
         </tbody>
       </table>
     </div>
+    <p class="compare-note reveal">Based on each tool's documentation, December 2026. Some need extra configuration, such as routing rules in ngrok and mitmproxy. zlodev's public URL needs <code>cloudflared</code> and changes on every run. <a href="https://github.com/vandot/zlodev/issues">Report a mistake</a></p>
   </div>
 </section>
 
