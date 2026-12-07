@@ -51,8 +51,8 @@ pub const Hold = struct {
 
 /// Begin a hold on an already state-tagged entry: pin it into the ring and acquire
 /// an intercept slot. Returns null if the ring is full of pins or every slot is
-/// busy; on the no-slot case the pinned entry is restored to a normal capture so
-/// the caller can fall back to forwarding it untouched.
+/// busy. Nothing is published then, so the caller forwards the message untouched
+/// and records it as a normal capture.
 pub fn begin(entry: *const requests.Entry, started: i64) ?Hold {
     const registered = requests.registerHold(entry.*) orelse return null;
     return .{ .id = registered.id, .slot = registered.slot, .started = started };
@@ -124,4 +124,22 @@ test "clear drops a registered Hold and its worker releases the pin" {
     var snapshot: requests.Entry = undefined;
     try testing.expect(!requests.snapshotPinned(h.id, &snapshot));
     try testing.expectEqual(@as(usize, 0), requests.getCount());
+}
+
+test "begin publishes nothing and evicts nothing when every intercept slot is busy" {
+    requests.clearAll();
+    defer requests.clearAll();
+    for (0..requests.max_entries) |i| requests.push(.{ .timestamp = @intCast(i) });
+
+    var busy: [intercept.max_pending]*intercept.PendingEntry = undefined;
+    for (&busy) |*slot| slot.* = intercept.acquire(requests.max_entries).?;
+    defer for (busy) |slot| intercept.release(slot);
+
+    for ([_]bool{ false, true }) |is_response| {
+        const e = requests.Entry{ .timestamp = 99, .state = .intercepted, .resp_intercepted = is_response };
+        try testing.expect(begin(&e, 0) == null);
+    }
+    var summaries: [requests.max_entries]requests.Summary = undefined;
+    try testing.expectEqual(requests.max_entries, requests.getSummaries(&summaries));
+    for (summaries, 0..) |s, i| try testing.expectEqual(@as(i64, @intCast(i)), s.timestamp);
 }
