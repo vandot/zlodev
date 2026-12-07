@@ -27,6 +27,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Syne:wght@600;700;800&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <script>document.documentElement.classList.add('js');</script>
   <style>
     :root {
       --bg: #080c13;
@@ -36,8 +37,8 @@
       --border: #1e2a3a;
       --border-light: #2a3a4e;
       --text: #e2eaf3;
-      --text-muted: #6b7f99;
-      --text-dim: #3d4f66;
+      --text-muted: #93a5bd;
+      --text-dim: #788da8;
       --accent: #4dacff;
       --accent-glow: #4dacff40;
       --accent-deep: #2563eb;
@@ -87,13 +88,18 @@
 
     /* Reveal animations */
     .reveal {
-      opacity: 0;
-      transform: translateY(24px);
       transition: opacity 0.7s cubic-bezier(0.16, 1, 0.3, 1), transform 0.7s cubic-bezier(0.16, 1, 0.3, 1);
     }
-    .reveal.visible {
-      opacity: 1;
-      transform: translateY(0);
+    /* Hidden only when the script can reveal it and motion is allowed */
+    @media (prefers-reduced-motion: no-preference) {
+      .js .reveal:not(.visible) {
+        opacity: 0;
+        transform: translateY(24px);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto !important; }
+      *, *::before, *::after { animation: none !important; transition: none !important; }
     }
 
     /* Nav */
@@ -292,21 +298,23 @@
     /* Install snippet */
     .install-snippet {
       margin: 52px auto 0;
-      max-width: 600px;
+      max-width: 780px;
     }
     .install-snippet pre {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 16px 20px;
+      padding: 16px 96px 16px 20px;
       font-family: var(--font-mono);
       font-size: 13px;
-      overflow-x: auto;
+      text-align: left;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
       position: relative;
       color: var(--text);
     }
     .install-snippet .prompt { color: var(--accent); user-select: none; margin-right: 8px; }
-    .install-note { margin: 12px 0 0; font-size: 0.85rem; color: var(--text-muted); }
+    .hero .install-note { max-width: none; margin: 12px 0 0; font-size: 0.85rem; line-height: 1.6; }
     .install-tabs { display: flex; gap: 4px; margin-bottom: 8px; justify-content: center; flex-wrap: wrap; }
     .install-tab {
       background: none;
@@ -610,10 +618,13 @@
     }
     .step-content .prompt { color: var(--accent); user-select: none; margin-right: 8px; }
     .step-content .comment { color: var(--text-dim); }
+    .step-alt { margin: 24px 0 8px; font-size: 15px; }
+    /* Lines up with the step text: 32px number + 20px gap */
     .quickstart-result {
-      text-align: center;
+      max-width: 580px;
+      margin: 32px auto 0;
+      padding-left: 52px;
       color: var(--text-muted);
-      margin-top: 40px;
       font-size: 15px;
     }
     .quickstart-result code {
@@ -631,8 +642,10 @@
       color: var(--text-muted);
       line-height: 1.7;
       max-width: 640px;
-      margin-bottom: 40px;
+      margin: 0 auto 40px;
+      text-align: center;
     }
+    .section-title:has(+ .section-subtitle) { margin-bottom: 16px; }
 
     /* Details / How it works */
     .details {
@@ -672,6 +685,9 @@
       font-family: var(--font-mono);
       color: var(--text);
     }
+
+    /* An odd last card fills its row */
+    .why-grid .detail-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
 
     /* Footer */
     footer {
@@ -727,6 +743,7 @@
       }
       .step-content .prompt { margin-right: 4px; }
       .step { gap: 12px; }
+      .quickstart-result { padding-left: 44px; }
       .quickstart { padding: 64px 0; }
       footer .container { flex-direction: column; gap: 16px; }
     }
@@ -740,8 +757,8 @@
     .compare-table th { color: var(--text-muted); font-weight: 500; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; }
     .compare-table th:nth-child(2) { color: var(--accent); }
     .compare-table td { color: var(--text); }
-    .cmp-yes { color: var(--green); font-weight: 700; }
-    .cmp-no { color: var(--text-dim); }
+    .compare-table .cmp-yes { color: var(--green); font-weight: 700; }
+    .compare-table .cmp-no { color: var(--text-dim); }
   </style>
 </head>
 <body>
@@ -878,12 +895,12 @@
 <section class="features" id="features">
   <div class="container">
     <div class="section-label reveal">Capabilities</div>
-    <div class="section-title reveal">Everything you need for local dev</div>
+    <h2 class="section-title reveal">Everything you need for local dev</h2>
     <div class="features-grid">
       <div class="feature reveal">
         <div class="feature-icon">~&gt;</div>
         <h3>HTTPS reverse proxy</h3>
-        <p>TLS termination with auto-generated CA and domain certificates. Your browser sees a trusted green lock.</p>
+        <p>TLS termination with auto-generated CA and domain certificates. No certificate warnings in your browser.</p>
       </div>
       <div class="feature reveal">
         <div class="feature-icon">/&rarr;</div>
@@ -949,16 +966,12 @@
 <section class="details" id="why-https">
   <div class="container">
     <div class="section-label reveal">The problem</div>
-    <div class="section-title reveal">Why HTTPS in local dev?</div>
+    <h2 class="section-title reveal">Why HTTPS in local dev?</h2>
     <p class="section-subtitle reveal">Browsers and upstream services gate real functionality behind TLS. Without local HTTPS, you're testing a different app than what runs in production.</p>
     <div class="details-grid why-grid">
       <div class="detail-card reveal">
-        <h3>Webhooks</h3>
-        <p>Stripe, GitHub, Twilio, and Slack all require HTTPS callback URLs. Without a local HTTPS endpoint you're deploying to staging just to test a handler, or re-registering ngrok URLs every session.</p>
-      </div>
-      <div class="detail-card reveal">
         <h3>OAuth &amp; OIDC flows</h3>
-        <p>Most identity providers (Entra ID, Auth0, Okta, Google) reject redirect URIs that aren't HTTPS. A valid local cert lets you complete the full auth flow without dev-only exceptions that diverge from production.</p>
+        <p>Many identity providers require HTTPS redirect URIs, often with an exception only for <code>localhost</code>. With a trusted local cert, you can test the login flow over HTTPS, like in production. Some providers accept only public domains, so check that yours allows <code>dev.lo</code>.</p>
       </div>
       <div class="detail-card reveal">
         <h3>Secure cookies &amp; SameSite</h3>
@@ -993,7 +1006,7 @@
 <section class="quickstart" id="quickstart">
   <div class="container">
     <div class="section-label reveal">Setup</div>
-    <div class="section-title reveal">Up and running in 60 seconds</div>
+    <h2 class="section-title reveal">Up and running in 60 seconds</h2>
     <div class="steps">
       <div class="step reveal">
         <div class="step-num">1</div>
@@ -1016,31 +1029,14 @@
           <h3>Start zlodev with your dev server</h3>
           <pre><span class="prompt">$</span>zlodev start --command="npm run dev"</pre>
           <p style="font-size: 13px; color: var(--text-muted); margin-top: 12px;">zlodev will start your dev server and show logs in a split-pane below the request list. Press <code>l</code> to toggle logs, <code>Tab</code> to switch focus, <code>j</code>/<code>k</code> to scroll, and <code>R</code> to restart.</p>
+          <p class="step-alt">Already running your dev server? Start zlodev on its own:</p>
+          <pre><span class="prompt">$</span>zlodev start</pre>
         </div>
       </div>
     </div>
     <p class="quickstart-result reveal">
       Your app is now at <code>https://dev.lo</code>
     </p>
-    <div style="margin-top: 48px; padding-top: 32px; border-top: 1px solid var(--border);">
-      <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 20px;">Or run your dev server separately:</p>
-      <div class="steps" style="margin-top: 24px;">
-        <div class="step reveal">
-          <div class="step-num">A</div>
-          <div class="step-content">
-            <h3>Start your dev server</h3>
-            <pre><span class="prompt">$</span>npm run dev</pre>
-          </div>
-        </div>
-        <div class="step reveal">
-          <div class="step-num">B</div>
-          <div class="step-content">
-            <h3>Start zlodev</h3>
-            <pre><span class="prompt">$</span>zlodev start</pre>
-          </div>
-        </div>
-      </div>
-    </div>
   </div>
 </section>
 
@@ -1049,7 +1045,7 @@
 <section class="details" id="how-it-works">
   <div class="container">
     <div class="section-label reveal">Architecture</div>
-    <div class="section-title reveal">How it works</div>
+    <h2 class="section-title reveal">How it works</h2>
     <div class="details-grid">
       <div class="detail-card reveal">
         <h3>DNS resolver</h3>
@@ -1076,7 +1072,7 @@
 <section class="details">
   <div class="container">
     <div class="section-label reveal">Development</div>
-    <div class="section-title reveal">Launch and monitor your dev server</div>
+    <h2 class="section-title reveal">Launch and monitor your dev server</h2>
     <p class="section-subtitle reveal">Integrated dev server launcher with live logs in the terminal UI.</p>
     <div class="details-grid">
       <div class="detail-card reveal">
@@ -1104,7 +1100,7 @@
 <section class="details">
   <div class="container">
     <div class="section-label reveal">Configuration</div>
-    <div class="section-title reveal">Options</div>
+    <h2 class="section-title reveal">Options</h2>
     <div class="details-grid">
       <div class="detail-card reveal">
         <h3>Multi-app routing</h3>
@@ -1136,7 +1132,7 @@
 <section class="details" id="compare">
   <div class="container">
     <div class="section-label reveal">Comparison</div>
-    <div class="section-title reveal">How zlodev compares</div>
+    <h2 class="section-title reveal">How zlodev compares</h2>
     <p class="section-subtitle reveal">zlodev replaces multiple tools with a single binary. Here's how it stacks up.</p>
     <div class="compare-table-wrap reveal">
       <table class="compare-table">
@@ -1234,8 +1230,11 @@ var observer = new IntersectionObserver(function(entries) {
       // Stagger siblings
       var siblings = entry.target.parentElement.querySelectorAll('.reveal');
       var idx = Array.prototype.indexOf.call(siblings, entry.target);
-      entry.target.style.transitionDelay = (idx * 0.06) + 's';
+      var delay = Math.min(idx, 3) * 0.06;
+      entry.target.style.transitionDelay = delay + 's';
       entry.target.classList.add('visible');
+      // Drop the delay afterwards so hover effects respond right away
+      setTimeout(function() { entry.target.style.transitionDelay = ''; }, delay * 1000 + 700);
       observer.unobserve(entry.target);
     }
   });
