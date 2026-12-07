@@ -141,11 +141,21 @@ fn writeHar(file: std.Io.File, src: anytype, version: []const u8, domain: []cons
         try wr.writeByte(file, ']');
 
         // Response content
+        const resp_body = entry.getRespBody();
         try wr.writeAll(file, ",\"content\":{\"size\":");
-        try wr.writeAll(file, std.fmt.bufPrint(&rbs_buf, "{d}", .{entry.resp_body_len}) catch "0");
+        try wr.writeAll(file, std.fmt.bufPrint(&rbs_buf, "{d}", .{resp_body.len}) catch "0");
         try wr.writeAll(file, ",\"mimeType\":\"\",\"text\":\"");
-        try writeJsonEscapedFile(file, entry.getRespBody());
-        try wr.writeAll(file, "\"}}");
+        if (std.unicode.utf8ValidateSlice(resp_body)) {
+            try writeJsonEscapedFile(file, resp_body);
+            try wr.writeByte(file, '"');
+        } else {
+            var buf: [4096]u8 = undefined;
+            var writer = file.writerStreaming(rt.io(), &buf);
+            try std.base64.standard.Encoder.encodeWriter(&writer.interface, resp_body);
+            try writer.interface.flush();
+            try wr.writeAll(file, "\",\"encoding\":\"base64\"");
+        }
+        try wr.writeAll(file, "}}");
 
         const cut = entry.requestTruncated() or entry.resp_body_truncated or entry.resp_headers_truncated;
         if (entry.error_len > 0 or cut) {
@@ -369,6 +379,38 @@ test "exportHar produces valid JSON structure" {
     try testing.expect(std.mem.indexOf(u8, content, "\"time\":15") != null);
     try testing.expect(std.mem.indexOf(u8, content, "\"name\":\"Content-Type\"") != null);
     try testing.expect(std.mem.indexOf(u8, content, "{\\\"ok\\\":true}") != null);
+}
+
+test "HAR encodes non-UTF-8 response bytes and keeps UTF-8 responses as text" {
+    const png_signature = "\x89PNG\r\n\x1a\n";
+    const utf8_text = "žluťoučký";
+    var entries = [_]requests.Entry{ .{}, .{} };
+    @memcpy(entries[0].resp_body[0..png_signature.len], png_signature);
+    entries[0].resp_body_len = png_signature.len;
+    @memcpy(entries[1].resp_body[0..utf8_text.len], utf8_text);
+    entries[1].resp_body_len = utf8_text.len;
+    var src = SliceSource{ .entries = &entries };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try exportHarTo(tmp.dir, "capture.har", &src, "test", "dev.lo", true);
+    const data = try tmp.dir.readFileAlloc(rt.io(), "capture.har", testing.allocator, .limited(4096));
+    defer testing.allocator.free(data);
+    try testing.expect(std.unicode.utf8ValidateSlice(data));
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    defer parsed.deinit();
+    const captures = parsed.value.object.get("log").?.object.get("entries").?.array.items;
+    const image = captures[0].object.get("response").?.object.get("content").?.object;
+    try testing.expectEqualStrings("base64", image.get("encoding").?.string);
+    try testing.expectEqual(@as(i64, png_signature.len), image.get("size").?.integer);
+    var decoded: [png_signature.len]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&decoded, image.get("text").?.string);
+    try testing.expectEqualSlices(u8, png_signature, &decoded);
+
+    const text = captures[1].object.get("response").?.object.get("content").?.object;
+    try testing.expect(text.get("encoding") == null);
+    try testing.expectEqualStrings(utf8_text, text.get("text").?.string);
 }
 
 test "exportHar with empty entries" {
