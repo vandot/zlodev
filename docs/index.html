@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
+    <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>zlodev — local HTTPS proxy with TUI</title>
   <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
@@ -772,6 +772,50 @@
     .compare-note { margin-top: 20px; font-size: 13px; color: var(--text-muted); }
     .compare-table th { text-transform: none; letter-spacing: 0; }
     .compare-table .cmp-no { color: var(--text-dim); }
+
+    /* Interactive terminal */
+    .terminal:focus-within { border-color: var(--accent); }
+    .terminal-body { height: 392px; display: flex; flex-direction: column; text-align: left; font-variant-ligatures: none; overflow: hidden; }
+    .terminal-body:focus { outline: none; }
+    .terminal-body [hidden] { display: none !important; }
+    .tui-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+    .tui-rows { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -18px; padding: 0 18px; }
+    .terminal-body .tui-row { cursor: default; }
+    .terminal-body .tui-row.held { background: #fbbf2414; }
+    .terminal-body .tui-row.selected { margin: 0 -18px; padding: 3px 18px; border-radius: 0; background: #1d4ed833; }
+    .terminal-body .method.get { color: var(--accent); }
+    .terminal-body .method.post { color: var(--green); }
+    .terminal-body .status.s4 { color: var(--yellow); }
+    .terminal-body .status.drop { color: var(--red); font-weight: 700; }
+    .tui-keys { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 0 -18px -18px; padding: 11px 18px; border-top: 1px solid var(--border); background: #0d1219; min-height: 43px; }
+    .tui-keys button { background: none; border: 0; padding: 0; font: inherit; color: var(--text-muted); cursor: pointer; }
+    .tui-keys button b { color: var(--accent); margin-right: 7px; }
+    .tui-keys button.main b, .tui-keys button.main { color: var(--yellow); }
+    .tui-keys button:hover { color: var(--text); }
+    .tui-keys button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .tui-heading { color: var(--yellow); font-weight: 700; margin-bottom: 12px; }
+    .tui-fields { display: grid; grid-template-columns: 76px 1fr; gap: 8px 0; }
+    .tui-fields label { color: var(--text-dim); padding-top: 5px; }
+    .tui-fields input, .tui-fields textarea { width: 100%; display: block; resize: none; border: 0; border-radius: 0; background: #0d1219; color: var(--text); font: inherit; padding: 5px 10px; caret-color: var(--yellow); }
+    .tui-fields :focus { outline: none; background: #1d4ed833; }
+    .tui-fields ::selection { background: var(--yellow); color: var(--bg); }
+    .tui-detail { flex: 1; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 19px; margin-bottom: 4px; }
+    .tui-detail b { color: var(--accent); }
+    .hero .terminal-hint { font-size: 15px; max-width: 620px; min-height: 26px; margin: 20px auto 0; }
+    @media (max-width: 768px) {
+      .terminal-body { height: 380px; }
+      .tui-rows, .tui-keys { margin-left: -12px; margin-right: -12px; padding-left: 12px; padding-right: 12px; }
+      .terminal-body .tui-row.selected { margin: 0 -12px; padding: 3px 12px; }
+      .tui-keys { margin-bottom: -12px; font-size: 13px; padding-top: 0; padding-bottom: 0; gap: 0 20px; }
+      .tui-keys button { min-height: 44px; }
+      .terminal-body .tui-row .time { display: block; width: 44px; }
+      .terminal-body .tui-col-header .time { display: block; width: 44px; }
+      .terminal-body .status { width: 46px; }
+      .terminal-body .autoscroll { display: none; }
+      .tui-fields { grid-template-columns: 62px 1fr; }
+      .tui-fields input, .tui-fields textarea { font-size: 16px; padding: 5px 8px; }
+      .hero .terminal-hint { min-height: 52px; }
+    }
   </style>
 </head>
 <body>
@@ -825,81 +869,38 @@
         <div class="terminal-title">zlodev</div>
         <div style="width: 52px"></div>
       </div>
-      <div class="terminal-body">
-        <div class="tui-title">zlodev</div>
-        <div class="tui-info">
-          <div><span class="label">STATUS</span> <span class="value running">running</span></div>
-          <div><span class="label">DOMAIN</span> <span class="value">dev.lo</span></div>
-          <div><span class="label">PROXY</span> <span class="value">https &rarr; 127.0.0.1:3000</span></div>
-          <div><span class="label">CA</span> <span class="value link">http://dev.lo/ca</span></div>
+      <div class="terminal-body" id="tui" tabindex="0" role="group" aria-label="Interactive zlodev terminal">
+        <div class="tui-view" id="v-list">
+          <div class="tui-title">zlodev</div>
+          <div class="tui-info">
+            <div><span class="label">STATUS</span> <span class="value running">running</span></div>
+            <div><span class="label">DOMAIN</span> <span class="value link">dev.lo</span></div>
+            <div><span class="label">PROXY</span> <span class="value">https &rarr; 127.0.0.1:3000</span></div>
+          </div>
+          <div class="tui-section-header" id="summary">REQUESTS (5) <span class="autoscroll">autoscroll</span> <span class="intercept">intercept:req:POST (1 held)</span></div>
+          <div class="tui-col-header"><span class="marker"></span><span class="method">METHOD</span><span class="status">STATUS</span><span class="time">TIME</span><span class="size">SIZE</span><span class="path">PATH</span></div>
+          <!-- Shown without JavaScript; the script replaces it -->
+          <div class="tui-rows" id="rows">
+            <div class="tui-row"><span class="marker"></span><span class="method get">GET</span><span class="status s2">200</span><span class="time">3ms</span><span class="size">4KB</span><span class="path">/</span></div>
+            <div class="tui-row"><span class="marker"></span><span class="method get">GET</span><span class="status s2">200</span><span class="time">5ms</span><span class="size">18KB</span><span class="path">/assets/style.css</span></div>
+            <div class="tui-row"><span class="marker"></span><span class="method get">GET</span><span class="status s2">200</span><span class="time">24ms</span><span class="size">40B</span><span class="path">/api/user/profile</span></div>
+            <div class="tui-row"><span class="marker"></span><span class="method get">GET</span><span class="status s4">404</span><span class="time">1ms</span><span class="size">21B</span><span class="path">/favicon.ico</span></div>
+            <div class="tui-row selected"><span class="marker">&gt;</span><span class="method post">POST</span><span class="status hold">HOLD</span><span class="time">4s</span><span class="size">0B</span><span class="path">/api/orders</span></div>
+          </div>
         </div>
-        <div class="tui-section-header">REQUESTS (7) <span class="autoscroll">autoscroll</span> <span class="intercept">intercept</span></div>
-        <div class="tui-col-header">
-          <span class="marker"></span>
-          <span class="method">METHOD</span>
-          <span class="status">STATUS</span>
-          <span class="time">TIME</span>
-          <span class="size">SIZE</span>
-          <span class="path">PATH</span>
-        </div>
-        <div class="tui-row">
-          <span class="marker"></span>
-          <span class="method get">GET</span>
-          <span class="status s3">301</span>
-          <span class="time">1ms</span>
-          <span class="size">0B</span>
-          <span class="path">/</span>
-        </div>
-        <div class="tui-row">
-          <span class="marker"></span>
-          <span class="method get">GET</span>
-          <span class="status s2">200</span>
-          <span class="time">3ms</span>
-          <span class="size">4.2KB</span>
-          <span class="path">/</span>
-        </div>
-        <div class="tui-row">
-          <span class="marker"></span>
-          <span class="method get">GET</span>
-          <span class="status s2">200</span>
-          <span class="time">5ms</span>
-          <span class="size">18KB</span>
-          <span class="path">/assets/style.css</span>
-        </div>
-        <div class="tui-row selected">
-          <span class="marker">&gt;</span>
-          <span class="method post">POST</span>
-          <span class="status s5">501</span>
-          <span class="time">1ms</span>
-          <span class="size">357B</span>
-          <span class="path">/api/auth/login</span>
-        </div>
-        <div class="tui-row">
-          <span class="marker"></span>
-          <span class="method get">GET</span>
-          <span class="status s2">200</span>
-          <span class="time">24ms</span>
-          <span class="size">1.1KB</span>
-          <span class="path">/api/user/profile</span>
-        </div>
-        <div class="tui-row">
-          <span class="marker"></span>
-          <span class="method post">POST</span>
-          <span class="status s2">200</span>
-          <span class="time">82ms</span>
-          <span class="size">1.1KB</span>
-          <span class="path">/api/auth/login</span>
-        </div>
-        <div class="tui-row">
-          <span class="marker"></span>
-          <span class="method resp">↳ POST</span>
-          <span class="status hold">RESP</span>
-          <span class="time">4s</span>
-          <span class="size">1.1KB</span>
-          <span class="path">/api/auth/login</span>
-        </div>
+        <div class="tui-view" id="v-detail" hidden><div class="tui-detail" id="detail"></div></div>
+        <form class="tui-view" id="v-edit" autocomplete="off" hidden>
+          <div class="tui-heading">EDIT REQUEST</div>
+          <div class="tui-fields">
+            <label for="f-method">METHOD</label><input id="f-method" spellcheck="false">
+            <label for="f-path">PATH</label><input id="f-path" spellcheck="false">
+            <label for="f-body">BODY</label><textarea id="f-body" rows="5" spellcheck="false" autocapitalize="off"></textarea>
+          </div>
+        </form>
+        <div class="tui-keys" id="keys"></div>
       </div>
     </div>
+    <p class="terminal-hint" id="hint" aria-live="polite"></p>
   </div>
 </section>
 
@@ -1178,6 +1179,196 @@ document.addEventListener('click', function(e) {
 document.addEventListener('keydown', function(e) {
   if (e.key === 'Escape') setMenu(false);
 });
+
+// Interactive terminal
+(function() {
+  var $ = function(id) { return document.getElementById(id); };
+  var entries = [], nextId = 1, cursor, view = 'list', intercept = true, last = null;
+
+  function esc(t) { return String(t).replace(/[&<>"]/g, function(c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+  function time(ms) { return ms >= 1000 ? Math.floor(ms / 1000) + 's' : Math.round(ms) + 'ms'; }
+  function size(n) { return n >= 1024 ? Math.floor(n / 1024) + 'KB' : n + 'B'; }
+  function pretty(t) { try { return JSON.stringify(JSON.parse(t), null, 2); } catch (e) { return t; } }
+  function current() { return entries.filter(function(e) { return e.id === cursor; })[0]; }
+  function heldEntry() { return entries.filter(function(e) { return e.state === 'held'; })[0]; }
+  function onHeld() { var e = current(); return e && e.state === 'held' ? e : null; }
+
+  function add(method, path, status, ms, bytes, req, resp) {
+    var e = { id: nextId++, method: method, path: path, status: status, ms: ms, bytes: bytes, req: req || '', resp: resp || '', state: 'done', t0: Date.now() };
+    entries.push(e);
+    if (entries.length > 40) entries.shift();
+    return e;
+  }
+
+  // A new order arrives; intercept decides whether it waits
+  function arrive() {
+    if (heldEntry()) return;
+    var e = add('POST', '/api/orders', 0, 0, 0, '{"item":"keyboard","qty":1}');
+    if (view === 'list') cursor = e.id;
+    if (intercept) e.state = 'held'; else answer(e, 38);
+    render();
+  }
+
+  // Stand-in dev server: checks stock, forgets about negative numbers
+  function answer(e, ms) {
+    var out = (function() {
+      if (e.path !== '/api/orders') return [404, { error: 'not found' }];
+      if (e.method !== 'POST') return [405, { error: 'method not allowed' }];
+      var d;
+      try { d = JSON.parse(e.req); } catch (err) { return [400, { error: 'invalid JSON' }]; }
+      if (!d || !Number.isInteger(d.qty)) return [422, { error: 'qty must be a whole number' }];
+      if (d.qty > 10) return [409, { error: 'only 10 in stock' }];
+      return [201, { qty: d.qty, total: d.qty * 80 }];
+    })();
+    e.state = 'done';
+    e.status = out[0];
+    e.resp = JSON.stringify(out[1]);
+    e.bytes = e.resp.length;
+    e.ms = ms;
+  }
+
+  function finish(e, kind) {
+    if (kind === 'drop') { e.state = 'dropped'; e.ms = Date.now() - e.t0; } else answer(e, Date.now() - e.t0);
+    last = { kind: kind, entry: e };
+    view = 'list';
+    render();
+    $('tui').focus({ preventScroll: true });
+  }
+
+  var act = {
+    edit: function() {
+      var e = onHeld();
+      if (!e) return;
+      view = 'edit';
+      $('f-method').value = e.method;
+      $('f-path').value = e.path;
+      $('f-body').value = pretty(e.req);
+      render();
+      var f = $('f-body'), m = /"qty":\s*/.exec(f.value);
+      f.focus({ preventScroll: true });
+      if (m) f.setSelectionRange(m.index + m[0].length, m.index + m[0].length + /^-?\d*/.exec(f.value.slice(m.index + m[0].length))[0].length);
+    },
+    save: function() {
+      var e = heldEntry();
+      if (view !== 'edit' || !e) return;
+      var body = $('f-body').value;
+      try { body = JSON.stringify(JSON.parse(body)); } catch (err) { /* send as typed */ }
+      var changed = body !== e.req || $('f-path').value !== e.path || $('f-method').value !== e.method;
+      e.method = $('f-method').value.trim().toUpperCase();
+      e.path = $('f-path').value.trim();
+      e.req = body;
+      finish(e, changed ? 'edited' : 'accept');
+    },
+    accept: function() { var e = onHeld(); if (e) finish(e, 'accept'); },
+    drop: function() { var e = onHeld(); if (e) finish(e, 'drop'); },
+    open: function() { if (current()) { view = 'detail'; render(); $('detail').scrollTop = 0; } },
+    back: function() { view = 'list'; render(); $('tui').focus({ preventScroll: true }); },
+    intercept: function() {
+      var e = heldEntry();
+      intercept = !intercept;
+      last = null;
+      if (!intercept && e) answer(e, Date.now() - e.t0);
+      view = 'list';
+      render();
+    },
+    next: function() { last = null; view = 'list'; arrive(); $('tui').focus({ preventScroll: true }); }
+  };
+
+  function move(d) {
+    if (view === 'detail') { $('detail').scrollTop += d * 19; return; }
+    var i = entries.indexOf(current()) + d;
+    cursor = entries[Math.max(0, Math.min(entries.length - 1, i))].id;
+    render();
+  }
+
+  // Keys work only while the terminal has focus
+  $('tui').addEventListener('keydown', function(ev) {
+    if (view === 'edit') {
+      if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') { ev.preventDefault(); act.save(); }
+      else if (ev.key === 'Escape') act.back();
+      return;
+    }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.target !== $('tui')) return;
+    var map = { e: act.edit, a: act.accept, d: act.drop, i: act.intercept,
+      j: function() { move(1); }, ArrowDown: function() { move(1); }, k: function() { move(-1); }, ArrowUp: function() { move(-1); } };
+    if (view === 'detail') { map.Escape = act.back; map.q = act.back; } else map.Enter = act.open;
+    if (map[ev.key]) { ev.preventDefault(); map[ev.key](); }
+  });
+  $('v-edit').addEventListener('submit', function(ev) { ev.preventDefault(); });
+  $('rows').addEventListener('click', function(ev) {
+    var row = ev.target.closest('.tui-row');
+    if (row) { cursor = +row.getAttribute('data-id'); render(); }
+  });
+  $('keys').addEventListener('click', function(ev) {
+    var b = ev.target.closest('button');
+    if (!b) return;
+    var name = b.getAttribute('data-act');
+    act[name]();
+    if (name !== 'edit') $('tui').focus({ preventScroll: true });
+  });
+
+  function hint() {
+    if (view === 'edit') return 'Change anything you like. Try a quantity of -5.';
+    if (last) {
+      var e = last.entry;
+      if (last.kind === 'drop') return 'Dropped. Your server never saw it, and the browser got a 502.';
+      if (e.status === 201 && JSON.parse(e.resp).total < 0) return 'Your server accepted an order for -5 keyboards. Good thing you checked.';
+      if (last.kind === 'edited') return 'Your server got the edited request and answered ' + e.status + '.';
+      return 'Sent on unchanged.';
+    }
+    if (heldEntry()) return 'Try it: this request is on hold until you edit, accept or drop it.';
+    return intercept ? '' : 'Intercept is off, so requests pass straight through.';
+  }
+
+  function keys() {
+    if (view === 'edit') return [['Ctrl+S', 'send', 'save', 1], ['Esc', 'cancel', 'back']];
+    var k = [];
+    if (onHeld()) k.push(['e', 'edit', 'edit', 1], ['a', 'accept', 'accept'], ['d', 'drop', 'drop']);
+    k.push(view === 'detail' ? ['Esc', 'back', 'back'] : ['Enter', 'open', 'open']);
+    if (view === 'list') k.push(['i', intercept ? 'intercept off' : 'intercept on', 'intercept']);
+    if (view === 'list' && !heldEntry()) k.push(['', 'send another request', 'next']);
+    return k;
+  }
+
+  function set(id, html) { if ($(id).getAttribute('data-html') !== html) { $(id).innerHTML = html; $(id).setAttribute('data-html', html); } }
+
+  function render() {
+    ['list', 'detail', 'edit'].forEach(function(v) { $('v-' + v).hidden = view !== v; });
+    var held = heldEntry();
+    set('summary', 'REQUESTS (' + entries.length + ') <span class="autoscroll">autoscroll</span>' + (intercept ? ' <span class="intercept">intercept:req:POST' + (held ? ' (1 held)' : '') + '</span>' : ''));
+    set('rows', entries.map(function(e) {
+      var st = e.state === 'held' ? ['hold', 'HOLD'] : e.state === 'dropped' ? ['drop', 'DROP'] : ['s' + String(e.status)[0], e.status];
+      return '<div class="tui-row' + (e.state === 'held' ? ' held' : '') + (e.id === cursor ? ' selected' : '') + '" data-id="' + e.id + '"><span class="marker">' + (e.id === cursor ? '&gt;' : '') +
+        '</span><span class="method ' + esc(e.method.toLowerCase()) + '">' + esc(e.method) + '</span><span class="status ' + st[0] + '">' + st[1] + '</span><span class="time">' + (e.state === 'held' ? '' : time(e.ms)) +
+        '</span><span class="size">' + size(e.bytes) + '</span><span class="path">' + esc(e.path) + '</span></div>';
+    }).join(''));
+    var sel = document.querySelector('#rows .selected');
+    if (sel && view === 'list') {
+      var box = $('rows'), top = sel.offsetTop - box.offsetTop;
+      if (top < box.scrollTop) box.scrollTop = top;
+      else if (top + sel.offsetHeight > box.scrollTop + box.clientHeight) box.scrollTop = top + sel.offsetHeight - box.clientHeight;
+    }
+    if (view === 'detail') {
+      var e = current();
+      $('detail').innerHTML = '<b>REQUEST</b>\n' + esc(e.method + ' ' + e.path) + '\n\n' + (e.state === 'done' ? 'Status: ' + e.status + '\nDuration: ' + time(e.ms) + '\n' : '') +
+        (e.req ? '\n<b>REQUEST BODY</b>\n' + esc(pretty(e.req)) + '\n' : '') + (e.resp ? '\n<b>RESPONSE BODY</b>\n' + esc(pretty(e.resp)) : '');
+    }
+    set('keys', keys().map(function(k) { return '<button type="button" data-act="' + k[2] + '"' + (k[3] ? ' class="main"' : '') + '>' + (k[0] ? '<b>' + k[0] + '</b>' : '') + k[1] + '</button>'; }).join(''));
+    set('hint', hint());
+    tick();
+  }
+  function tick() {
+    var h = heldEntry(), cell = h && document.querySelector('#rows [data-id="' + h.id + '"] .time');
+    if (cell) cell.textContent = time(Date.now() - h.t0);
+  }
+
+  add('GET', '/', 200, 3, 4301);
+  add('GET', '/assets/style.css', 200, 5, 18432);
+  add('GET', '/api/user/profile', 200, 24, 40, '', '{"name":"Ana","email":"ana@example.com"}');
+  add('GET', '/favicon.ico', 404, 1, 21, '', '{"error":"not found"}');
+  arrive();
+  setInterval(tick, 250);
+})();
 
 // Reveal on scroll
 var reveals = document.querySelectorAll('.reveal');
