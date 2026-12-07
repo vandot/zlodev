@@ -224,7 +224,7 @@ const EditState = struct {
             self.body_buf[0..self.body_len];
         if (self.resp_edit) {
             // method_buf holds the status code string; keep the current status if unparseable.
-            const status = std.fmt.parseInt(u16, self.method_buf[0..self.method_len], 10) catch hold.currentStatus();
+            const status: ?u16 = std.fmt.parseInt(u16, self.method_buf[0..self.method_len], 10) catch null;
             return hold.commitResponse(status, self.headers_buf[0..self.headers_len], body_slice);
         } else {
             return hold.commitRequest(self.method_buf[0..self.method_len], self.path_buf[0..self.path_len], self.headers_buf[0..self.headers_len], body_slice);
@@ -259,14 +259,10 @@ const EditState = struct {
         self.active = true;
     }
 
-    /// Open the editor for the entry at `logical` (the `e` action). Resolves the
-    /// index, classifies the phase, snapshots the held entry off the lock, and loads
-    /// it in request- or response-edit mode. Returns false (caller stays in list) for
-    /// a missing entry or a completed response, which can't be edited.
-    fn open(self: *EditState, alloc: std.mem.Allocator, logical: usize) bool {
-        const hold = requests.editHeld(logical) orelse return false; // missing or response_done
+    /// Open the selected Entry in the editor if its phase permits editing.
+    fn open(self: *EditState, alloc: std.mem.Allocator, id: requests.EntryId) bool {
         var snap: requests.Entry = undefined;
-        hold.snapshot(&snap);
+        const hold = requests.editHeld(id, &snap) orelse return false;
         switch (hold.phase) {
             .response_held => self.loadResponseFromEntry(alloc, &snap, hold),
             .request_held => self.loadFromEntry(alloc, &snap, hold, true),
@@ -278,11 +274,10 @@ const EditState = struct {
 
     /// Open the editor in replay mode (the `r` action): only plain request entries
     /// qualify. Returns false for anything held or response-oriented.
-    fn openForReplay(self: *EditState, alloc: std.mem.Allocator, logical: usize) bool {
-        const hold = requests.editHeld(logical) orelse return false;
-        if (hold.phase != .request) return false; // only plain request entries replay
+    fn openForReplay(self: *EditState, alloc: std.mem.Allocator, id: requests.EntryId) bool {
         var snap: requests.Entry = undefined;
-        hold.snapshot(&snap);
+        const hold = requests.editHeld(id, &snap) orelse return false;
+        if (hold.phase != .request) return false;
         if (snap.requestTruncated()) return false; // would replay something else
         self.loadFromEntry(alloc, &snap, hold, false);
         return true;
@@ -381,9 +376,9 @@ const EditState = struct {
 /// (clipboard, files, network, child process). Tests swap them for fakes.
 const Effects = struct {
     copyText: *const fn ([]const u8) bool = clipboard.copyText,
-    copyAsCurl: *const fn (std.mem.Allocator, usize, []const u8) clipboard.CopyResult = clipboard.copyAsCurl,
+    copyAsCurl: *const fn (std.mem.Allocator, requests.EntryId, []const u8) clipboard.CopyResult = clipboard.copyAsCurl,
     exportHar: *const fn ([]const u8, []const u8, bool, *[64]u8) ?usize = har.exportHar,
-    replay: *const fn (usize) bool = replayEntry,
+    replay: *const fn (requests.EntryId) ReplayResult = replayEntry,
     restartSubprocess: *const fn () void = subprocess.restart,
 };
 
@@ -406,7 +401,8 @@ const TuiState = struct {
     logs_autoscroll: bool = true,
     view: View = .list,
     detail_scroll: usize = 0,
-    detail_index: usize = 0,
+    detail_id: ?requests.EntryId = null,
+    detail_truncated: bool = false,
     show_help: bool = false,
     show_body: bool = false,
     edit_state: EditState = .{},
@@ -426,9 +422,21 @@ const TuiState = struct {
 
     summaries: []requests.Summary,
     summary_count: usize = 0,
-    // Maps filtered index -> index in summaries (= logical index)
+    last_generation: u64 = 0,
+    // Maps filtered index to an index in the current summaries.
     filter_map: [requests.max_entries]usize = undefined,
     filtered_count: usize = 0,
+
+    fn selected(self: *const TuiState) ?*const requests.Summary {
+        const index = search.selectedIndex(&self.filter_map, self.filtered_count, self.cursor) orelse return null;
+        return &self.summaries[index];
+    }
+
+    fn setDetail(self: *TuiState, summary: *const requests.Summary) void {
+        self.detail_id = summary.id;
+        self.detail_truncated = summary.request_truncated;
+        self.detail_scroll = 0;
+    }
 };
 
 const KeyResult = enum { none, quit };
@@ -555,9 +563,7 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                 st.scroll_offset = 0;
             }
             if (key.matches(vaxis.Key.enter, .{})) {
-                // Map filtered cursor to real logical index
-                st.detail_index = search.selectedIndex(&st.filter_map, st.filtered_count, st.cursor) orelse return .none;
-                st.detail_scroll = 0;
+                st.setDetail(st.selected() orelse return .none);
                 st.view = .detail;
             }
             if (key.matches('i', .{})) {
@@ -569,20 +575,19 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                 }
             }
             if (key.matches('a', .{}))
-                acceptEntry(search.selectedIndex(&st.filter_map, st.filtered_count, st.cursor) orelse return .none);
+                requests.acceptEntry((st.selected() orelse return .none).id);
             if (key.matches('A', .{}))
                 intercept.acceptAll();
             if (key.matches('C', .{}))
                 requests.clearAll();
             if (key.matches('*', .{})) {
-                const bi = requests.logicalToBackingIndex(search.selectedIndex(&st.filter_map, st.filtered_count, st.cursor) orelse return .none) orelse return .none;
-                requests.toggleStar(bi);
+                requests.toggleStar((st.selected() orelse return .none).id);
             }
             if (key.matches('d', .{}))
-                dropOrDeleteEntry(search.selectedIndex(&st.filter_map, st.filtered_count, st.cursor) orelse return .none);
+                requests.dropOrDeleteEntry((st.selected() orelse return .none).id);
             if (key.matches('c', .{})) {
-                const sel = search.selectedIndex(&st.filter_map, st.filtered_count, st.cursor) orelse return .none;
-                const msg: []const u8 = switch (st.effects.copyAsCurl(st.alloc, sel, st.domain)) {
+                const sel = st.selected() orelse return .none;
+                const msg: []const u8 = switch (st.effects.copyAsCurl(st.alloc, sel.id, st.domain)) {
                     .copied => "Copied as curl!",
                     .truncated => "Request too large to copy: captured copy is truncated",
                     .missing => "",
@@ -613,10 +618,10 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                 st.flash_time = rt.milliTimestamp();
             }
             if (key.matches('r', .{})) {
-                const sel = search.selectedIndex(&st.filter_map, st.filtered_count, st.cursor) orelse return .none;
-                if (st.edit_state.openForReplay(st.alloc, sel)) {
+                const sel = st.selected() orelse return .none;
+                if (st.edit_state.openForReplay(st.alloc, sel.id)) {
                     st.view = .edit;
-                } else if (sel < st.summary_count and st.summaries[sel].request_truncated) {
+                } else if (sel.request_truncated) {
                     const msg = "Request too large to replay: captured copy is truncated";
                     @memcpy(st.flash_buf[0..msg.len], msg);
                     st.flash_len = msg.len;
@@ -630,15 +635,15 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                     @memcpy(st.flash_buf[0..msg.len], msg);
                     st.flash_len = msg.len;
                     st.flash_time = rt.milliTimestamp();
-                } else if (search.selectedIndex(&st.filter_map, st.filtered_count, st.cursor)) |sel| {
-                    const msg: []const u8 = if (st.effects.replay(sel)) "Replayed!" else "Request too large to replay: captured copy is truncated";
+                } else if (st.selected()) |sel| {
+                    const msg = st.effects.replay(sel.id).message();
                     @memcpy(st.flash_buf[0..msg.len], msg);
                     st.flash_len = msg.len;
                     st.flash_time = rt.milliTimestamp();
                 }
             }
             if (key.matches('e', .{})) {
-                if (st.edit_state.open(st.alloc, search.selectedIndex(&st.filter_map, st.filtered_count, st.cursor) orelse return .none)) st.view = .edit;
+                if (st.edit_state.open(st.alloc, (st.selected() orelse return .none).id)) st.view = .edit;
             }
         },
         .detail => {
@@ -649,11 +654,11 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
             } else if (key.matches('k', .{}) or key.matches(vaxis.Key.up, .{})) {
                 st.detail_scroll -|= 1;
             } else if (key.matches('n', .{}) or key.matches(vaxis.Key.right, .{})) {
-                st.cursor +|= 1;
-                st.detail_scroll = 0;
+                if (st.cursor + 1 < st.filtered_count) st.cursor += 1;
+                if (st.selected()) |sel| st.setDetail(sel);
             } else if (key.matches('p', .{}) or key.matches(vaxis.Key.left, .{})) {
                 st.cursor -|= 1;
-                st.detail_scroll = 0;
+                if (st.selected()) |sel| st.setDetail(sel);
             } else if (key.matches('G', .{})) {
                 st.detail_scroll = std.math.maxInt(usize);
             } else if (key.matches('g', .{})) {
@@ -668,14 +673,13 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                     st.intercept_len = 0;
                 }
             } else if (key.matches('*', .{})) {
-                const bi = requests.logicalToBackingIndex(st.detail_index) orelse return .none;
-                requests.toggleStar(bi);
+                requests.toggleStar(st.detail_id orelse return .none);
             } else if (key.matches('a', .{})) {
-                acceptEntry(st.detail_index);
+                requests.acceptEntry(st.detail_id orelse return .none);
             } else if (key.matches('d', .{})) {
-                dropOrDeleteEntry(st.detail_index);
+                requests.dropOrDeleteEntry(st.detail_id orelse return .none);
             } else if (key.matches('c', .{})) {
-                const msg: []const u8 = switch (st.effects.copyAsCurl(st.alloc, st.detail_index, st.domain)) {
+                const msg: []const u8 = switch (st.effects.copyAsCurl(st.alloc, st.detail_id orelse return .none, st.domain)) {
                     .copied => "Copied as curl!",
                     .truncated => "Request too large to copy: captured copy is truncated",
                     .missing => "",
@@ -691,16 +695,16 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                     st.flash_time = rt.milliTimestamp();
                 }
             } else if (key.matches('r', .{})) {
-                if (st.edit_state.openForReplay(st.alloc, st.detail_index)) {
+                if (st.edit_state.openForReplay(st.alloc, st.detail_id orelse return .none)) {
                     st.view = .edit;
-                } else if (st.detail_index < st.summary_count and st.summaries[st.detail_index].request_truncated) {
+                } else if (st.detail_truncated) {
                     const msg = "Request too large to replay: captured copy is truncated";
                     @memcpy(st.flash_buf[0..msg.len], msg);
                     st.flash_len = msg.len;
                     st.flash_time = rt.milliTimestamp();
                 }
             } else if (key.matches('R', .{})) {
-                const msg: []const u8 = if (st.effects.replay(st.detail_index)) "Replayed!" else "Request too large to replay: captured copy is truncated";
+                const msg = st.effects.replay(st.detail_id orelse return .none).message();
                 @memcpy(st.flash_buf[0..msg.len], msg);
                 st.flash_len = msg.len;
                 st.flash_time = rt.milliTimestamp();
@@ -708,7 +712,7 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                 st.show_body = !st.show_body;
                 st.detail_scroll = 0;
             } else if (key.matches('e', .{})) {
-                if (st.edit_state.open(st.alloc, st.detail_index)) st.view = .edit;
+                if (st.edit_state.open(st.alloc, st.detail_id orelse return .none)) st.view = .edit;
             }
         },
         .edit => {
@@ -771,6 +775,12 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
 /// Per-frame refresh: copies summaries from the ring, applies the search
 /// filter into filter_map, clamps the cursor to the filtered list.
 fn refreshFrame(st: *TuiState) void {
+    const selected_id = if (st.view == .detail)
+        st.detail_id
+    else if (st.selected()) |sel|
+        sel.id
+    else
+        null;
     st.summary_count = requests.getSummaries(st.summaries);
     const raw_count = st.summary_count;
     const search_term = st.search_buf[0..st.search_len];
@@ -789,11 +799,34 @@ fn refreshFrame(st: *TuiState) void {
         st.filtered_count = raw_count;
     }
 
-    // Clamp cursor to filtered list (key handlers read it through search.selectedIndex)
-    if (st.filtered_count > 0) {
-        if (st.cursor >= st.filtered_count) st.cursor = st.filtered_count - 1;
-    } else {
-        st.cursor = 0;
+    var latest = st.last_generation;
+    for (st.summaries[0..raw_count]) |summary| {
+        latest = @max(latest, summary.id.generation);
+    }
+    var newest_matching = st.last_generation;
+    var follow: ?usize = null;
+    var selected_row: ?usize = null;
+    for (st.filter_map[0..st.filtered_count], 0..) |index, row| {
+        const id = st.summaries[index].id;
+        if (selected_id) |selected| {
+            if (selected.generation == id.generation) selected_row = row;
+        }
+        if (id.generation > newest_matching) {
+            newest_matching = id.generation;
+            follow = row;
+        }
+    }
+    st.last_generation = latest;
+    if (st.req_autoscroll) {
+        if (follow) |row| {
+            st.cursor = row;
+            if (st.view == .detail) st.setDetail(st.selected().?);
+            return;
+        }
+    }
+    st.cursor = selected_row orelse @min(st.cursor, st.filtered_count -| 1);
+    if (st.view == .detail and selected_row != null) {
+        st.detail_truncated = st.selected().?.request_truncated;
     }
 }
 
@@ -843,7 +876,6 @@ pub fn run(alloc: std.mem.Allocator, domain: []const u8, target_port: u16, route
         .summaries = try std.heap.page_allocator.alloc(requests.Summary, requests.max_entries),
     };
     defer std.heap.page_allocator.free(st.summaries);
-    var last_count: usize = 0;
     const detail_entry = try std.heap.page_allocator.create(requests.Entry);
     defer std.heap.page_allocator.destroy(detail_entry);
 
@@ -859,20 +891,12 @@ pub fn run(alloc: std.mem.Allocator, domain: []const u8, target_port: u16, route
             }
         }
 
-        const current_count = requests.getCount();
-
         const win = vx.window();
         win.clear();
 
         refreshFrame(&st);
         const raw_count = st.summary_count;
         const search_term = st.search_buf[0..st.search_len];
-
-        if (st.req_autoscroll and current_count > last_count and st.filtered_count > 0) {
-            st.cursor = st.filtered_count - 1;
-            if (st.view == .detail) st.detail_scroll = 0;
-        }
-        last_count = current_count;
 
         share.checkTimeout(rt.milliTimestamp());
 
@@ -937,12 +961,11 @@ pub fn run(alloc: std.mem.Allocator, domain: []const u8, target_port: u16, route
                 }
             },
             .detail => {
-                // Resolve filtered cursor to real logical index
-                if (st.filtered_count > 0) {
-                    st.detail_index = st.filter_map[st.cursor];
-                }
-                const entry: ?*const requests.Entry = if (st.filtered_count > 0 and requests.copyEntry(st.detail_index, detail_entry)) detail_entry else null;
-                drawDetail(alloc, win, entry, st.detail_index, raw_count, st.req_autoscroll, &st.detail_scroll, st.show_help, st.show_body);
+                const entry: ?*const requests.Entry = if (st.detail_id) |id|
+                    if (requests.copyById(id, detail_entry)) detail_entry else null
+                else
+                    null;
+                drawDetail(alloc, win, entry, if (st.filtered_count > 0) st.filter_map[st.cursor] else 0, raw_count, st.req_autoscroll, &st.detail_scroll, st.show_help, st.show_body);
             },
             .edit => {
                 drawEdit(win, &st.edit_state);
@@ -1900,26 +1923,6 @@ fn grapheme(ch: u8) []const u8 {
     return &S.table[ch];
 }
 
-/// Accept an intercepted request at the given logical index.
-fn acceptEntry(logical: usize) void {
-    const backing_idx = requests.logicalToBackingIndex(logical) orelse return;
-    switch (requests.phaseOf(backing_idx)) {
-        .request_held, .response_held => {},
-        else => return,
-    }
-    intercept.resolve(backing_idx, .accept);
-}
-
-/// Drop an intercepted request or delete a completed request at the given logical index.
-fn dropOrDeleteEntry(logical: usize) void {
-    const backing_idx = requests.logicalToBackingIndex(logical) orelse return;
-    switch (requests.phaseOf(backing_idx)) {
-        .request_held, .response_held => intercept.resolve(backing_idx, .drop),
-        // remove() no-ops on already-deleted entries.
-        else => requests.remove(backing_idx),
-    }
-}
-
 /// Append to the detail view's line buffer; once a long body has filled it, extra
 /// lines (headings, truncation notes) are dropped instead of indexing past the end.
 fn pushLine(lines: []DetailLine, count: *usize, line: DetailLine) void {
@@ -1928,30 +1931,37 @@ fn pushLine(lines: []DetailLine, count: *usize, line: DetailLine) void {
     count.* += 1;
 }
 
-/// Replay an entry on a detached thread. Returns false only when refused because
-/// the captured request is truncated (replaying it would send something else).
-fn replayEntry(logical: usize) bool {
-    const copy = std.heap.page_allocator.create(requests.Entry) catch return true;
-    if (!requests.copyEntry(logical, copy)) {
-        std.heap.page_allocator.destroy(copy);
-        return true;
+const ReplayResult = enum {
+    replayed,
+    truncated,
+    missing,
+    unavailable,
+    failed,
+
+    fn message(self: ReplayResult) []const u8 {
+        return switch (self) {
+            .replayed => "Replayed!",
+            .truncated => "Request too large to replay: captured copy is truncated",
+            .missing => "Entry no longer available",
+            .unavailable => "This Entry cannot be replayed",
+            .failed => "Replay failed",
+        };
     }
-    if (copy.state == .intercepted or copy.resp_intercepted) {
-        std.heap.page_allocator.destroy(copy);
-        return true;
-    }
-    if (copy.requestTruncated()) {
-        std.heap.page_allocator.destroy(copy);
-        return false;
-    }
-    const thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, proxy.replay, .{
-        copy,
-    }) catch {
-        std.heap.page_allocator.destroy(copy);
-        return true;
+};
+
+/// Replay a snapshot of the selected Entry on a detached thread.
+fn replayEntry(id: requests.EntryId) ReplayResult {
+    const copy = std.heap.page_allocator.create(requests.Entry) catch return .failed;
+    const result: ReplayResult = result: {
+        if (!requests.copyById(id, copy)) break :result .missing;
+        if (copy.state == .intercepted or copy.resp_intercepted) break :result .unavailable;
+        if (copy.requestTruncated()) break :result .truncated;
+        const thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, proxy.replay, .{copy}) catch break :result .failed;
+        thread.detach();
+        break :result .replayed;
     };
-    thread.detach();
-    return true;
+    if (result != .replayed) std.heap.page_allocator.destroy(copy);
+    return result;
 }
 
 // ---------------------------------------------------------------- tests
@@ -2275,14 +2285,14 @@ const KeyRec = struct {
     var copied_len: usize = 0;
     var copy_result: bool = true;
     var curl_calls: usize = 0;
-    var curl_index: usize = 0;
+    var curl_id: requests.EntryId = .{};
 
     fn reset() void {
         copy_calls = 0;
         copied_len = 0;
         copy_result = true;
         curl_calls = 0;
-        curl_index = 0;
+        curl_id = .{};
     }
 
     fn copyText(text: []const u8) bool {
@@ -2296,9 +2306,9 @@ const KeyRec = struct {
         return copied_buf[0..copied_len];
     }
 
-    fn copyAsCurl(_: std.mem.Allocator, logical: usize, _: []const u8) clipboard.CopyResult {
+    fn copyAsCurl(_: std.mem.Allocator, id: requests.EntryId, _: []const u8) clipboard.CopyResult {
         curl_calls += 1;
-        curl_index = logical;
+        curl_id = id;
         return .copied;
     }
 
@@ -2306,8 +2316,8 @@ const KeyRec = struct {
         return null;
     }
 
-    fn replay(_: usize) bool {
-        return true;
+    fn replay(_: requests.EntryId) ReplayResult {
+        return .replayed;
     }
 
     fn restart() void {}
@@ -2566,7 +2576,7 @@ test "tui: c copies the selected entry as curl" {
     st.cursor = 1;
     _ = handleKey(&st, pk('c'));
     try std.testing.expectEqual(@as(usize, 1), KeyRec.curl_calls);
-    try std.testing.expectEqual(search.selectedIndex(&st.filter_map, st.filtered_count, 1).?, KeyRec.curl_index);
+    try std.testing.expectEqual(st.summaries[1].id, KeyRec.curl_id);
     try std.testing.expectEqualStrings("Copied as curl!", st.flash_buf[0..st.flash_len]);
 }
 
@@ -2584,6 +2594,46 @@ test "tui: star toggles on the selected entry" {
     _ = handleKey(&st, pk('*'));
     refreshFrame(&st);
     try std.testing.expect(!st.summaries[0].starred);
+}
+
+test "tui: an evicted row cannot star the Entry that replaced it" {
+    const sums = try testSummaries();
+    defer std.testing.allocator.free(sums);
+    var st = testState(sums);
+    requests.clearAll();
+    defer requests.clearAll();
+    st.req_autoscroll = false;
+    pushPath("/selected");
+    for (1..requests.max_entries) |_| pushPath("/other");
+    refreshFrame(&st);
+    const selected = st.selected().?.id;
+
+    pushPath("/replacement");
+    _ = handleKey(&st, pk('*'));
+    _ = handleKey(&st, nk(vaxis.Key.enter));
+    refreshFrame(&st);
+    try std.testing.expectEqual(selected, st.detail_id.?);
+    _ = handleKey(&st, pk('*'));
+    var entry: requests.Entry = undefined;
+    try std.testing.expect(!requests.copyById(st.detail_id.?, &entry));
+    try std.testing.expect(!st.summaries[0].starred);
+    try std.testing.expect(!st.summaries[st.summary_count - 1].starred);
+}
+
+test "tui: autoscroll follows new Entries when the ring is full" {
+    const sums = try testSummaries();
+    defer std.testing.allocator.free(sums);
+    var st = testState(sums);
+    requests.clearAll();
+    defer requests.clearAll();
+    for (0..requests.max_entries) |_| pushPath("/first");
+    refreshFrame(&st);
+
+    st.cursor = 0;
+    pushPath("/newest");
+    refreshFrame(&st);
+    try std.testing.expectEqual(requests.max_entries, st.summary_count);
+    try std.testing.expectEqualStrings("/newest", st.selected().?.getPath());
 }
 
 test "tui: l and Tab only act with a dev server" {

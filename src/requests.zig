@@ -29,6 +29,12 @@ pub const Phase = enum {
     response_done, // settled response capture (read-only)
 };
 
+/// Identity of one publication in the capture ring, valid until it is removed.
+pub const EntryId = struct {
+    slot: usize = 0,
+    generation: u64 = 0,
+};
+
 pub const Entry = struct {
     method: [16]u8 = @splat(0),
     method_len: u8 = 0,
@@ -59,7 +65,7 @@ pub const Entry = struct {
     error_msg: [160]u8 = @splat(0),
     error_len: u8 = 0,
     state: EntryState = .normal,
-    pinned: bool = false,
+    pinned: bool = false, // worker owns this slot independently of starring
     starred: bool = false,
     shared: bool = false, // true when the request arrived through the public share tunnel
     route_index: u8 = 0xff, // 0xff = no route match, otherwise index into routes
@@ -109,6 +115,7 @@ pub const Entry = struct {
 /// The fields the request list and search read, copied out under the lock so the
 /// TUI never reads a ring slot a worker is overwriting (~600 bytes vs ~69 KB).
 pub const Summary = struct {
+    id: EntryId = .{},
     method: [16]u8 = @splat(0),
     method_len: u8 = 0,
     path: [512]u8 = @splat(0),
@@ -159,81 +166,84 @@ pub const Summary = struct {
 };
 
 var mutex: std.Io.Mutex = .init;
-var entries: [max_entries]*Entry = undefined;
-// All-zero so the ring (~34 MB) lands in .bss, not in the binary. The default
-// route_index (0xff) would break that; push overwrites the whole slot anyway.
+// All-zero so the ring (~34 MB) lands in .bss. Push overwrites the whole slot.
 var entries_backing: [max_entries]Entry = @splat(Entry{ .route_index = 0 });
+var generations: [max_entries]u64 = @splat(0);
+var last_generation: u64 = 0;
 var count: usize = 0;
 var live_count: usize = 0;
 var write_pos: usize = 0;
-var initialized: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
-
-fn ensureInit() void {
-    if (initialized.load(.acquire)) return;
-    for (0..max_entries) |i| {
-        entries[i] = &entries_backing[i];
-    }
-    initialized.store(true, .release);
-}
 
 pub fn push(entry: Entry) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    ensureInit();
-    // Skip pinned entries
-    var attempts: usize = 0;
-    while (entries_backing[write_pos].pinned and attempts < max_entries) {
-        write_pos = (write_pos + 1) % max_entries;
-        attempts += 1;
-    }
-    if (attempts >= max_entries) return; // All pinned, drop entry
-    // If overwriting a live (non-deleted) entry, decrement live count
-    if (count >= max_entries and entries_backing[write_pos].state != .deleted) {
-        live_count -|= 1;
-    }
-    entries_backing[write_pos] = entry;
-    live_count += 1;
-    write_pos = (write_pos + 1) % max_entries;
-    if (count < max_entries) count += 1;
+    _ = pushLocked(entry, false);
 }
 
-/// Push an entry and pin it so it won't be overwritten. Returns the backing index, or null if all slots are pinned.
-pub fn pushAndPin(entry: Entry) ?usize {
+/// Publish a capture with a worker pin, independent of any operator star.
+pub fn pushAndPin(entry: Entry) ?EntryId {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    ensureInit();
-    // Skip pinned entries
-    var attempts: usize = 0;
-    while (entries_backing[write_pos].pinned and attempts < max_entries) {
-        write_pos = (write_pos + 1) % max_entries;
-        attempts += 1;
-    }
-    if (attempts >= max_entries) return null;
-    // If overwriting a live (non-deleted) entry, decrement live count
-    if (count >= max_entries and entries_backing[write_pos].state != .deleted) {
-        live_count -|= 1;
-    }
-    entries_backing[write_pos] = entry;
-    entries_backing[write_pos].pinned = true;
-    live_count += 1;
-    const idx = write_pos;
-    write_pos = (write_pos + 1) % max_entries;
-    if (count < max_entries) count += 1;
-    return idx;
+    return pushLocked(entry, true);
 }
 
-/// Direct access by backing array index. Internal: callers mutate ring-resident
-/// entries only through the transition/edit ops, and read them via phaseOf/snapshot.
-fn getByBackingIndex(idx: usize) *Entry {
-    return &entries_backing[idx];
+fn pushLocked(entry: Entry, pinned: bool) ?EntryId {
+    for (0..max_entries) |_| {
+        const slot = write_pos;
+        const current = &entries_backing[slot];
+        write_pos = (write_pos + 1) % max_entries;
+        if (current.pinned or current.starred) continue;
+        if (count < max_entries) {
+            count += 1;
+        } else if (current.state != .deleted) {
+            live_count -= 1;
+        }
+        current.* = entry;
+        current.pinned = pinned;
+        live_count += 1;
+        last_generation += 1;
+        generations[slot] = last_generation;
+        return .{ .slot = slot, .generation = last_generation };
+    }
+    return null;
+}
+
+/// Publish and register the Hold together so Clear History cannot miss it.
+pub fn registerHold(entry: Entry) ?struct { id: EntryId, slot: *intercept.PendingEntry } {
+    mutex.lockUncancelable(rt.io());
+    defer mutex.unlock(rt.io());
+    const id = pushLocked(entry, true) orelse return null;
+    const slot = intercept.acquire(id.slot) orelse {
+        const stored = &entries_backing[id.slot];
+        stored.state = .normal;
+        if (stored.resp_intercepted) stored.duration_ms = 0;
+        stored.resp_intercepted = false;
+        stored.pinned = false;
+        return null;
+    };
+    return .{ .id = id, .slot = slot };
+}
+
+fn getByBackingIndex(id: EntryId) *Entry {
+    return &entries_backing[id.slot];
+}
+
+fn findLocked(id: EntryId) ?*Entry {
+    if (id.generation == 0 or generations[id.slot] != id.generation) return null;
+    return getByBackingIndex(id);
+}
+
+fn findVisibleLocked(id: EntryId) ?*Entry {
+    const entry = findLocked(id) orelse return null;
+    return if (entry.state == .deleted) null else entry;
 }
 
 /// Update a pinned entry in-place (thread-safe) and unpin it.
 /// req_body is not updated here — it's already set during pushAndPin (and may have been edited).
-pub fn finishEntry(idx: usize, status: u16, duration_ms: u64, resp_headers: []const u8, resp_body: []const u8) void {
+pub fn finishEntry(id: EntryId, status: u16, duration_ms: u64, resp_headers: []const u8, resp_body: []const u8) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    const e = &entries_backing[idx];
+    const e = findLocked(id) orelse return;
     e.status = status;
     e.duration_ms = duration_ms;
     const rh_len = @min(resp_headers.len, max_header_len);
@@ -242,32 +252,25 @@ pub fn finishEntry(idx: usize, status: u16, duration_ms: u64, resp_headers: []co
     const rsb_len = @min(resp_body.len, max_body_len);
     @memcpy(e.resp_body[0..rsb_len], resp_body[0..rsb_len]);
     e.resp_body_len = @intCast(rsb_len);
-    if (!e.starred) e.pinned = false;
+    e.pinned = false;
 }
 
 /// Finish a response-intercepted entry. Response data is already in the entry (and may have been edited).
 /// Just updates duration and unpins.
-pub fn finishResponseIntercept(idx: usize, duration_ms: u64) void {
+pub fn finishResponseIntercept(id: EntryId, duration_ms: u64) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    const e = &entries_backing[idx];
+    const e = findLocked(id) orelse return;
     e.duration_ms = duration_ms;
-    if (!e.starred) e.pinned = false;
+    e.pinned = false;
 }
 
 /// Clear the pinned flag on an entry.
-pub fn unpin(idx: usize) void {
+pub fn unpin(id: EntryId) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    if (!entries_backing[idx].starred) entries_backing[idx].pinned = false;
-}
-
-/// Classify a ring-resident entry by phase + hold state (locked read).
-/// The read counterpart to the transition ops below.
-pub fn phaseOf(idx: usize) Phase {
-    mutex.lockUncancelable(rt.io());
-    defer mutex.unlock(rt.io());
-    return phaseOfEntry(&entries_backing[idx]);
+    const e = findLocked(id) orelse return;
+    e.pinned = false;
 }
 
 fn phaseOfEntry(e: *const Entry) Phase {
@@ -277,61 +280,41 @@ fn phaseOfEntry(e: *const Entry) Phase {
     return if (e.state == .intercepted) .request_held else .request;
 }
 
-/// Current status of a ring-resident entry (locked read).
-pub fn statusOf(idx: usize) u16 {
+/// A worker can still read its pinned capture after Clear History hides it.
+pub fn snapshotPinned(id: EntryId, dest: *Entry) bool {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    return entries_backing[idx].status;
+    const e = findLocked(id) orelse return false;
+    if (!e.pinned) return false;
+    dest.* = e.*;
+    return true;
 }
 
-/// Copy a ring-resident entry (by backing index) into caller storage, under the mutex.
-/// Used where a held entry must be read off the lock (e.g. forwarding, TUI edit load).
-pub fn snapshotByBackingIndex(idx: usize, dest: *Entry) void {
+pub fn markAccepted(id: EntryId) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    dest.* = entries_backing[idx];
+    const e = findVisibleLocked(id) orelse return;
+    e.state = .accepted;
 }
 
-/// Mark a held entry accepted. The pin is kept until a finish op runs.
-pub fn markAccepted(idx: usize) void {
+pub fn markDropped(id: EntryId, duration_ms: u64) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    entries_backing[idx].state = .accepted;
-}
-
-/// Mark a held entry dropped and record how long it was held.
-pub fn markDropped(idx: usize, duration_ms: u64) void {
-    mutex.lockUncancelable(rt.io());
-    defer mutex.unlock(rt.io());
-    const e = &entries_backing[idx];
-    e.state = .dropped;
-    e.duration_ms = duration_ms;
-}
-
-/// Release a request-phase hold back to a normal capture (intercept skipped/declined).
-pub fn releaseHold(idx: usize) void {
-    mutex.lockUncancelable(rt.io());
-    defer mutex.unlock(rt.io());
-    entries_backing[idx].state = .normal;
-}
-
-/// Release a response-phase entry back to a normal capture (intercept skipped).
-pub fn releaseResponseHold(idx: usize, duration_ms: u64) void {
-    mutex.lockUncancelable(rt.io());
-    defer mutex.unlock(rt.io());
-    const e = &entries_backing[idx];
-    e.state = .normal;
-    e.resp_intercepted = false;
-    e.duration_ms = duration_ms;
+    const e = findLocked(id) orelse return;
+    if (e.state != .deleted) {
+        e.state = .dropped;
+        e.duration_ms = duration_ms;
+    }
+    e.pinned = false;
 }
 
 /// Finish an entry that was accepted but left dangling on an error exit:
-/// only acts if still pinned (not starred) and in the accepted state.
-pub fn finishIfDangling(idx: usize, status: u16, duration_ms: u64) void {
+/// only acts if the worker still owns the pin.
+pub fn finishIfDangling(id: EntryId, status: u16, duration_ms: u64) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    const e = &entries_backing[idx];
-    if (e.pinned and !e.starred and e.state == .accepted) {
+    const e = findLocked(id) orelse return;
+    if (e.pinned and (e.state == .accepted or e.state == .deleted)) {
         e.status = status;
         e.duration_ms = duration_ms;
         e.resp_headers_len = 0;
@@ -341,37 +324,23 @@ pub fn finishIfDangling(idx: usize, status: u16, duration_ms: u64) void {
 }
 
 /// Finish a held entry whose request failed before a response: status, reason, no
-/// response data, unpinned (unless starred).
-pub fn finishFailed(idx: usize, status: u16, duration_ms: u64, reason: []const u8) void {
+/// response data, and release the worker pin.
+pub fn finishFailed(id: EntryId, status: u16, duration_ms: u64, reason: []const u8) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    const e = &entries_backing[idx];
+    const e = findLocked(id) orelse return;
     e.status = status;
     e.duration_ms = duration_ms;
     e.resp_headers_len = 0;
     e.resp_body_len = 0;
     e.setError(reason);
-    if (!e.starred) e.pinned = false;
+    e.pinned = false;
 }
 
-/// A handle to a ring entry opened for editing by the TUI. Bundles the backing
-/// index with the phase observed at open time, so the editor never passes a raw
-/// index around and every write re-checks, under the lock, that the entry is still
-/// held in the expected phase before touching it. Obtain one via `editHeld`.
+/// A phase and identity captured together when opening the editor.
 pub const EditableHold = struct {
-    idx: usize,
+    id: EntryId,
     phase: Phase,
-
-    /// Copy the held entry into caller storage (locked), e.g. to load the editor.
-    pub fn snapshot(self: EditableHold, dest: *Entry) void {
-        snapshotByBackingIndex(self.idx, dest);
-    }
-
-    /// Status currently recorded on the entry — the response editor's fallback when
-    /// the typed status code is unparseable.
-    pub fn currentStatus(self: EditableHold) u16 {
-        return statusOf(self.idx);
-    }
 
     /// Apply edited request fields, but only if the entry is still held at the
     /// request phase. Slices are clamped. Returns false if the hold was resolved
@@ -379,7 +348,7 @@ pub const EditableHold = struct {
     pub fn commitRequest(self: EditableHold, method: []const u8, path: []const u8, headers: []const u8, body: []const u8) bool {
         mutex.lockUncancelable(rt.io());
         defer mutex.unlock(rt.io());
-        const e = &entries_backing[self.idx];
+        const e = findVisibleLocked(self.id) orelse return false;
         if (e.state != .intercepted or e.resp_intercepted) return false;
         const m = @min(method.len, e.method.len);
         @memcpy(e.method[0..m], method[0..m]);
@@ -398,12 +367,12 @@ pub const EditableHold = struct {
 
     /// Apply edited response fields, but only if the entry is still held at the
     /// response phase. Slices are clamped. Returns false if the hold was resolved.
-    pub fn commitResponse(self: EditableHold, status: u16, headers: []const u8, body: []const u8) bool {
+    pub fn commitResponse(self: EditableHold, status: ?u16, headers: []const u8, body: []const u8) bool {
         mutex.lockUncancelable(rt.io());
         defer mutex.unlock(rt.io());
-        const e = &entries_backing[self.idx];
+        const e = findVisibleLocked(self.id) orelse return false;
         if (e.state != .intercepted or !e.resp_intercepted) return false;
-        e.status = status;
+        if (status) |value| e.status = value;
         const h = @min(headers.len, max_header_len);
         @memcpy(e.resp_headers[0..h], headers[0..h]);
         e.resp_headers_len = @intCast(h);
@@ -414,83 +383,86 @@ pub const EditableHold = struct {
         return true;
     }
 
-    /// Resolve the intercept hold with accept, releasing the blocked proxy thread.
     pub fn accept(self: EditableHold) void {
-        intercept.resolve(self.idx, .accept);
+        acceptEntry(self.id);
     }
 };
 
-/// Open an editable handle on the entry at a logical index. Returns null for a
-/// missing entry or a settled response (`response_done`, read-only). The phase is
-/// captured so the caller can pick request- vs response-edit mode and so commits can
-/// detect a hold that was resolved meanwhile.
-pub fn editHeld(logical: usize) ?EditableHold {
-    const idx = logicalToBackingIndex(logical) orelse return null;
+/// Classify and snapshot the same Entry under one lock.
+pub fn editHeld(id: EntryId, dest: *Entry) ?EditableHold {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    const ph = phaseOfEntry(&entries_backing[idx]);
-    if (ph == .response_done) return null;
-    return EditableHold{ .idx = idx, .phase = ph };
+    const e = findVisibleLocked(id) orelse return null;
+    const phase = phaseOfEntry(e);
+    if (phase == .response_done) return null;
+    dest.* = e.*;
+    return .{ .id = id, .phase = phase };
 }
 
-/// Toggle the starred flag on an entry. Starred entries are pinned to survive ring buffer overflow.
-pub fn toggleStar(idx: usize) void {
+pub fn toggleStar(id: EntryId) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    const e = &entries_backing[idx];
+    const e = findVisibleLocked(id) orelse return;
     e.starred = !e.starred;
-    if (e.starred) {
-        e.pinned = true;
-    } else if (e.state != .intercepted) {
-        e.pinned = false;
-    }
 }
 
-/// Mark an entry as deleted by backing index.
-pub fn remove(idx: usize) void {
+pub fn acceptEntry(id: EntryId) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    if (entries_backing[idx].state != .deleted) {
-        live_count -|= 1;
-    }
-    entries_backing[idx].state = .deleted;
+    const e = findVisibleLocked(id) orelse return;
+    if (e.state == .intercepted) intercept.resolve(id.slot, .accept);
 }
 
-/// Clear all entries.
+pub fn dropOrDeleteEntry(id: EntryId) void {
+    mutex.lockUncancelable(rt.io());
+    defer mutex.unlock(rt.io());
+    const e = findVisibleLocked(id) orelse return;
+    if (e.state == .intercepted) {
+        intercept.resolve(id.slot, .drop);
+    } else {
+        e.state = .deleted;
+        e.starred = false;
+        live_count -= 1;
+    }
+}
+
+/// Hide history immediately. A worker retains its capture until releasing its pin.
 pub fn clearAll() void {
-    // First, drop all pending intercepts to wake blocked proxy threads.
+    mutex.lockUncancelable(rt.io());
+    defer mutex.unlock(rt.io());
     intercept.dropAll();
 
-    // Spin-wait for proxy threads to process drops and release their slots (up to 100ms).
-    var wait_iters: usize = 0;
-    while (intercept.getPendingCount() > 0 and wait_iters < 100) : (wait_iters += 1) {
-        rt.sleepMs(1);
+    var has_worker_pins = false;
+    for (&entries_backing) |*e| {
+        e.state = .deleted;
+        e.starred = false;
+        e.resp_intercepted = false;
+        has_worker_pins = has_worker_pins or e.pinned;
     }
-
-    mutex.lockUncancelable(rt.io());
-    defer mutex.unlock(rt.io());
-    for (0..max_entries) |i| {
-        entries_backing[i].state = .deleted;
-        entries_backing[i].pinned = false;
-        entries_backing[i].starred = false;
-        entries_backing[i].resp_intercepted = false;
-    }
-    count = 0;
     live_count = 0;
-    write_pos = 0;
+    if (!has_worker_pins) {
+        count = 0;
+        write_pos = 0;
+    }
 }
 
-/// Convert a logical index (0 = oldest, skipping deleted) to a backing array index.
-pub fn logicalToBackingIndex(logical: usize) ?usize {
+pub fn copyById(id: EntryId, dest: *Entry) bool {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    if (count == 0) return null;
+    const e = findVisibleLocked(id) orelse return false;
+    dest.* = e.*;
+    return true;
+}
+
+fn idAt(logical: usize) ?EntryId {
+    mutex.lockUncancelable(rt.io());
+    defer mutex.unlock(rt.io());
     const ring_start = if (count >= max_entries) write_pos else 0;
     var seen: usize = 0;
     for (0..count) |i| {
-        const idx = (ring_start + i) % max_entries;
-        if (entries_backing[idx].state == .deleted) continue;
-        if (seen == logical) return idx;
+        const slot = (ring_start + i) % max_entries;
+        if (entries_backing[slot].state == .deleted) continue;
+        if (seen == logical) return .{ .slot = slot, .generation = generations[slot] };
         seen += 1;
     }
     return null;
@@ -501,7 +473,6 @@ pub fn logicalToBackingIndex(logical: usize) ?usize {
 pub fn getSummaries(buf: []Summary) usize {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    ensureInit();
     if (count == 0) return 0;
     const ring_start = if (count >= max_entries) write_pos else 0;
     var written: usize = 0;
@@ -510,6 +481,7 @@ pub fn getSummaries(buf: []Summary) usize {
         const idx = (ring_start + i) % max_entries;
         if (entries_backing[idx].state == .deleted) continue;
         buf[written] = Summary.of(&entries_backing[idx]);
+        buf[written].id = .{ .slot = idx, .generation = generations[idx] };
         written += 1;
     }
     return written;
@@ -520,7 +492,6 @@ pub fn getSummaries(buf: []Summary) usize {
 pub fn copyEntry(logical: usize, dest: *Entry) bool {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    ensureInit();
     if (count == 0) return false;
     const ring_start = if (count >= max_entries) write_pos else 0;
     var seen: usize = 0;
@@ -544,6 +515,11 @@ pub fn getCount() usize {
 
 // --- Unit Tests ---
 
+fn resetForTest() void {
+    for (&entries_backing) |*e| e.pinned = false;
+    clearAll();
+}
+
 /// Test helper: a copy of the entry at `logical`, or null.
 fn testEntry(logical: usize) ?Entry {
     var e: Entry = undefined;
@@ -551,7 +527,7 @@ fn testEntry(logical: usize) ?Entry {
 }
 
 test "getSummaries stops at the buffer size" {
-    clearAll();
+    resetForTest();
     push(makeEntry("GET", "/a", 200));
     push(makeEntry("GET", "/b", 200));
     var buf: [1]Summary = undefined;
@@ -629,7 +605,7 @@ test "push and getCount" {
 }
 
 test "copyEntry returns entries in order" {
-    clearAll();
+    resetForTest();
     push(makeEntry("GET", "/first", 200));
     push(makeEntry("POST", "/second", 201));
 
@@ -646,7 +622,7 @@ test "copyEntry returns entries in order" {
 }
 
 test "getSummaries basic" {
-    clearAll();
+    resetForTest();
     push(makeEntry("GET", "/a", 200));
     push(makeEntry("POST", "/b", 201));
     push(makeEntry("PUT", "/c", 204));
@@ -660,7 +636,7 @@ test "getSummaries basic" {
 }
 
 test "summary carries shared flag" {
-    clearAll();
+    resetForTest();
     var e = makeEntry("GET", "/shared", 200);
     e.shared = true;
     push(e);
@@ -671,14 +647,14 @@ test "summary carries shared flag" {
 }
 
 test "remove marks entry as deleted" {
-    clearAll();
+    resetForTest();
     push(makeEntry("GET", "/a", 200));
     push(makeEntry("POST", "/b", 201));
     try testing.expectEqual(@as(usize, 2), getCount());
 
-    // Remove first entry (backing index via logicalToBackingIndex)
-    const idx = logicalToBackingIndex(0) orelse return error.TestUnexpectedResult;
-    remove(idx);
+    // Remove first entry (backing index via idAt)
+    const idx = idAt(0) orelse return error.TestUnexpectedResult;
+    dropOrDeleteEntry(idx);
 
     try testing.expectEqual(@as(usize, 1), getCount());
     // testEntry(0) should now be /b (skips deleted)
@@ -687,7 +663,7 @@ test "remove marks entry as deleted" {
 }
 
 test "clearAll resets everything" {
-    clearAll();
+    resetForTest();
     push(makeEntry("GET", "/a", 200));
     push(makeEntry("POST", "/b", 201));
     try testing.expectEqual(@as(usize, 2), getCount());
@@ -698,7 +674,7 @@ test "clearAll resets everything" {
 }
 
 test "pushAndPin and unpin" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(makeEntry("GET", "/pinned", 200)) orelse return error.TestUnexpectedResult;
 
     try testing.expectEqual(@as(usize, 1), getCount());
@@ -711,7 +687,7 @@ test "pushAndPin and unpin" {
 }
 
 test "finishEntry updates fields and unpins" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(makeEntry("POST", "/api", 0)) orelse return error.TestUnexpectedResult;
 
     const resp_hdrs = "Content-Type: application/json";
@@ -727,7 +703,7 @@ test "finishEntry updates fields and unpins" {
 }
 
 test "ring buffer wraps and overwrites oldest" {
-    clearAll();
+    resetForTest();
     // Fill the buffer
     for (0..max_entries) |i| {
         var path_buf: [16]u8 = undefined;
@@ -758,7 +734,7 @@ test "ring buffer wraps and overwrites oldest" {
 }
 
 test "push skips pinned entries" {
-    clearAll();
+    resetForTest();
     // Pin the first slot
     const idx = pushAndPin(makeEntry("GET", "/pinned", 200)) orelse return error.TestUnexpectedResult;
     _ = idx;
@@ -776,13 +752,13 @@ test "push skips pinned entries" {
     push(overflow);
 
     // Pinned entry should still be there
-    const pinned = getByBackingIndex(0);
+    const pinned = &entries_backing[0];
     try testing.expect(pinned.pinned);
     try testing.expectEqualStrings("/pinned", pinned.getPath());
 }
 
 test "pushAndPin returns null when all slots pinned" {
-    clearAll();
+    resetForTest();
     // Pin all slots
     for (0..max_entries) |_| {
         _ = pushAndPin(makeEntry("GET", "/p", 200));
@@ -791,35 +767,35 @@ test "pushAndPin returns null when all slots pinned" {
     try testing.expect(pushAndPin(makeEntry("GET", "/fail", 200)) == null);
 }
 
-test "logicalToBackingIndex skips deleted" {
-    clearAll();
+test "idAt skips deleted" {
+    resetForTest();
     push(makeEntry("GET", "/a", 200));
     push(makeEntry("POST", "/b", 201));
     push(makeEntry("PUT", "/c", 204));
 
     // Delete /b (logical index 1)
-    const b_idx = logicalToBackingIndex(1) orelse return error.TestUnexpectedResult;
-    remove(b_idx);
+    const b_idx = idAt(1) orelse return error.TestUnexpectedResult;
+    dropOrDeleteEntry(b_idx);
 
     // Logical 0 = /a, logical 1 = /c (skipped deleted /b)
-    const idx0 = logicalToBackingIndex(0) orelse return error.TestUnexpectedResult;
+    const idx0 = idAt(0) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("/a", getByBackingIndex(idx0).getPath());
-    const idx1 = logicalToBackingIndex(1) orelse return error.TestUnexpectedResult;
+    const idx1 = idAt(1) orelse return error.TestUnexpectedResult;
     try testing.expectEqualStrings("/c", getByBackingIndex(idx1).getPath());
 
     // Logical 2 should be null
-    try testing.expect(logicalToBackingIndex(2) == null);
+    try testing.expect(idAt(2) == null);
 }
 
 test "getSummaries skips deleted entries" {
-    clearAll();
+    resetForTest();
     push(makeEntry("GET", "/a", 200));
     push(makeEntry("POST", "/b", 201));
     push(makeEntry("PUT", "/c", 204));
 
     // Delete /b
-    const idx = logicalToBackingIndex(1) orelse return error.TestUnexpectedResult;
-    remove(idx);
+    const idx = idAt(1) orelse return error.TestUnexpectedResult;
+    dropOrDeleteEntry(idx);
 
     var buf: [10]Summary = undefined;
     const n = getSummaries(&buf);
@@ -828,9 +804,9 @@ test "getSummaries skips deleted entries" {
     try testing.expectEqualStrings("/c", buf[1].getPath());
 }
 
-test "logicalToBackingIndex empty" {
-    clearAll();
-    try testing.expect(logicalToBackingIndex(0) == null);
+test "idAt empty" {
+    resetForTest();
+    try testing.expect(idAt(0) == null);
 }
 
 test "truncation flags default false" {
@@ -840,7 +816,7 @@ test "truncation flags default false" {
 }
 
 test "truncation flags preserved through push" {
-    clearAll();
+    resetForTest();
     var e = makeEntry("POST", "/upload", 200);
     e.req_body_truncated = true;
     push(e);
@@ -851,7 +827,7 @@ test "truncation flags preserved through push" {
 }
 
 test "truncation flags preserved through pushAndPin" {
-    clearAll();
+    resetForTest();
     var e = makeEntry("POST", "/data", 200);
     e.resp_body_truncated = true;
     const idx = pushAndPin(e) orelse return error.TestUnexpectedResult;
@@ -862,10 +838,10 @@ test "truncation flags preserved through pushAndPin" {
     unpin(idx);
 }
 
-test "toggleStar pins and unpins" {
-    clearAll();
+test "toggleStar does not change worker ownership" {
+    resetForTest();
     push(makeEntry("GET", "/star-test", 200));
-    const backing_idx = logicalToBackingIndex(0) orelse return error.TestUnexpectedResult;
+    const backing_idx = idAt(0) orelse return error.TestUnexpectedResult;
     const e = getByBackingIndex(backing_idx);
 
     try testing.expect(!e.starred);
@@ -873,7 +849,7 @@ test "toggleStar pins and unpins" {
 
     toggleStar(backing_idx);
     try testing.expect(e.starred);
-    try testing.expect(e.pinned);
+    try testing.expect(!e.pinned);
 
     toggleStar(backing_idx);
     try testing.expect(!e.starred);
@@ -881,7 +857,7 @@ test "toggleStar pins and unpins" {
 }
 
 test "toggleStar unstar keeps pinned if intercepted" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(makeEntry("GET", "/intercept-star", 200)) orelse return error.TestUnexpectedResult;
     const e = getByBackingIndex(idx);
     e.state = .intercepted;
@@ -899,7 +875,7 @@ test "toggleStar unstar keeps pinned if intercepted" {
 }
 
 test "finishEntry preserves pin when starred" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(makeEntry("POST", "/api", 0)) orelse return error.TestUnexpectedResult;
     const e = getByBackingIndex(idx);
 
@@ -908,15 +884,15 @@ test "finishEntry preserves pin when starred" {
     try testing.expect(e.starred);
     try testing.expect(e.pinned);
 
-    // Finish — should stay pinned because starred
+    // Finish releases only the worker pin.
     finishEntry(idx, 200, 50, "Content-Type: text/plain", "ok");
-    try testing.expect(e.pinned);
+    try testing.expect(!e.pinned);
     try testing.expect(e.starred);
     try testing.expectEqual(@as(u16, 200), e.status);
 }
 
 test "finishEntry unpins when not starred" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(makeEntry("POST", "/api", 0)) orelse return error.TestUnexpectedResult;
     const e = getByBackingIndex(idx);
     try testing.expect(!e.starred);
@@ -927,7 +903,7 @@ test "finishEntry unpins when not starred" {
 }
 
 test "finishResponseIntercept updates duration and unpins" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(makeEntry("GET", "/resp", 200)) orelse return error.TestUnexpectedResult;
     const e = getByBackingIndex(idx);
     e.resp_intercepted = true;
@@ -945,7 +921,7 @@ test "finishResponseIntercept updates duration and unpins" {
 }
 
 test "finishResponseIntercept preserves pin when starred" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(makeEntry("GET", "/resp-star", 200)) orelse return error.TestUnexpectedResult;
     const e = getByBackingIndex(idx);
     e.resp_intercepted = true;
@@ -954,12 +930,13 @@ test "finishResponseIntercept preserves pin when starred" {
     try testing.expect(e.starred);
 
     finishResponseIntercept(idx, 99);
-    try testing.expect(e.pinned); // stays pinned because starred
+    try testing.expect(!e.pinned);
+    try testing.expect(e.starred);
     try testing.expectEqual(@as(u64, 99), e.duration_ms);
 }
 
 test "resp_intercepted flag" {
-    clearAll();
+    resetForTest();
     var e = makeEntry("GET", "/test", 200);
     try testing.expect(!e.resp_intercepted);
 
@@ -971,7 +948,7 @@ test "resp_intercepted flag" {
 }
 
 test "clearAll resets resp_intercepted and starred" {
-    clearAll();
+    resetForTest();
     var e = makeEntry("GET", "/test", 200);
     e.resp_intercepted = true;
     e.starred = true;
@@ -979,16 +956,16 @@ test "clearAll resets resp_intercepted and starred" {
 
     clearAll();
     // After clearAll, backing entries should have flags reset
-    const backing = getByBackingIndex(0);
+    const backing = &entries_backing[0];
     try testing.expect(!backing.resp_intercepted);
     try testing.expect(!backing.starred);
 }
 
 test "starred entry survives ring buffer overflow" {
-    clearAll();
+    resetForTest();
     // Push and star first entry
     push(makeEntry("GET", "/starred", 200));
-    const star_idx = logicalToBackingIndex(0) orelse return error.TestUnexpectedResult;
+    const star_idx = idAt(0) orelse return error.TestUnexpectedResult;
     toggleStar(star_idx);
 
     // Fill remaining slots and overflow
@@ -1001,12 +978,12 @@ test "starred entry survives ring buffer overflow" {
     // Starred entry should still exist
     const starred = getByBackingIndex(star_idx);
     try testing.expect(starred.starred);
-    try testing.expect(starred.pinned);
+    try testing.expect(!starred.pinned);
     try testing.expectEqualStrings("/starred", starred.getPath());
 }
 
-test "unpin preserves pinned flag on starred entries" {
-    clearAll();
+test "unpin releases worker ownership while preserving the star" {
+    resetForTest();
     // Push and pin an entry
     const e = Entry{ .timestamp = 1 };
     const idx = pushAndPin(e).?;
@@ -1017,9 +994,9 @@ test "unpin preserves pinned flag on starred entries" {
     try testing.expect(entry.starred);
     try testing.expect(entry.pinned);
 
-    // Unpin should NOT clear pinned because it's starred
     unpin(idx);
-    try testing.expect(entry.pinned);
+    try testing.expect(!entry.pinned);
+    try testing.expect(entry.starred);
 
     // Unstar, then unpin should clear pinned
     toggleStar(idx);
@@ -1045,7 +1022,7 @@ test "phaseOf classifies the (state, resp_intercepted) pair" {
 }
 
 test "transition ops set the consistent pair" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(Entry{ .timestamp = 1 }).?;
 
     markAccepted(idx);
@@ -1054,18 +1031,10 @@ test "transition ops set the consistent pair" {
     markDropped(idx, 42);
     try testing.expectEqual(EntryState.dropped, getByBackingIndex(idx).state);
     try testing.expectEqual(@as(u64, 42), getByBackingIndex(idx).duration_ms);
-
-    // Response hold release clears both the state and the resp marker atomically.
-    getByBackingIndex(idx).state = .intercepted;
-    getByBackingIndex(idx).resp_intercepted = true;
-    releaseResponseHold(idx, 7);
-    try testing.expectEqual(EntryState.normal, getByBackingIndex(idx).state);
-    try testing.expect(!getByBackingIndex(idx).resp_intercepted);
-    try testing.expectEqual(@as(u64, 7), getByBackingIndex(idx).duration_ms);
 }
 
-test "finishIfDangling only finishes accepted, pinned, unstarred entries" {
-    clearAll();
+test "finishIfDangling finishes an accepted worker pin" {
+    resetForTest();
     const idx = pushAndPin(Entry{ .timestamp = 1 }).?;
 
     // Not accepted yet → no-op, still pinned.
@@ -1080,16 +1049,16 @@ test "finishIfDangling only finishes accepted, pinned, unstarred entries" {
 }
 
 test "EditableHold.commitRequest applies while held, no-ops once resolved" {
-    clearAll();
+    resetForTest();
     var e = Entry{ .timestamp = 1, .state = .intercepted };
     @memcpy(e.method[0..3], "GET");
     e.method_len = 3;
     const idx = pushAndPin(e).?;
-    const hold = EditableHold{ .idx = idx, .phase = .request_held };
+    const hold = EditableHold{ .id = idx, .phase = .request_held };
 
     try testing.expect(hold.commitRequest("POST", "/x", "H: 1\r\n", "body"));
     var snap: Entry = undefined;
-    hold.snapshot(&snap);
+    try testing.expect(copyById(idx, &snap));
     try testing.expectEqualStrings("POST", snap.getMethod());
     try testing.expectEqualStrings("/x", snap.getPath());
     try testing.expectEqualStrings("body", snap.getReqBody());
@@ -1097,21 +1066,49 @@ test "EditableHold.commitRequest applies while held, no-ops once resolved" {
     // Once the hold is resolved (no longer .intercepted), commits must not write.
     markAccepted(idx);
     try testing.expect(!hold.commitRequest("PUT", "/y", "", ""));
-    hold.snapshot(&snap);
+    try testing.expect(copyById(idx, &snap));
     try testing.expectEqualStrings("POST", snap.getMethod()); // unchanged
 }
 
 test "EditableHold commits are gated by request vs response phase" {
-    clearAll();
+    resetForTest();
     const rq_idx = pushAndPin(Entry{ .timestamp = 1, .state = .intercepted, .resp_intercepted = false }).?;
-    const rq_hold = EditableHold{ .idx = rq_idx, .phase = .request_held };
+    const rq_hold = EditableHold{ .id = rq_idx, .phase = .request_held };
     try testing.expect(rq_hold.commitRequest("POST", "/x", "", ""));
     try testing.expect(!rq_hold.commitResponse(200, "", "")); // wrong phase, rejected
 
     const rs_idx = pushAndPin(Entry{ .timestamp = 2, .state = .intercepted, .resp_intercepted = true }).?;
-    const rs_hold = EditableHold{ .idx = rs_idx, .phase = .response_held };
+    const rs_hold = EditableHold{ .id = rs_idx, .phase = .response_held };
     try testing.expect(rs_hold.commitResponse(404, "X: y\r\n", "nope"));
     try testing.expect(!rs_hold.commitRequest("GET", "/", "", "")); // wrong phase, rejected
+}
+
+test "a stale Entry ID and editor cannot act on a reused slot" {
+    resetForTest();
+    const old = pushAndPin(Entry{ .state = .intercepted }).?;
+    var snap: Entry = undefined;
+    const editor = editHeld(old, &snap).?;
+    markAccepted(old);
+    finishEntry(old, 200, 1, "", "");
+    clearAll();
+
+    const replacement = registerHold(Entry{ .state = .intercepted }).?;
+    defer {
+        intercept.resolve(replacement.id.slot, .drop);
+        _ = intercept.awaitAndRelease(replacement.slot);
+        markDropped(replacement.id, 0);
+    }
+    try testing.expectEqual(old.slot, replacement.id.slot);
+    try testing.expect(!copyById(old, &snap));
+    try testing.expect(!editor.commitRequest("PUT", "/stale", "", ""));
+    toggleStar(old);
+    dropOrDeleteEntry(old);
+    finishEntry(old, 502, 0, "", "");
+    try testing.expect(copyById(replacement.id, &snap));
+    try testing.expectEqualStrings("", snap.getPath());
+    try testing.expectEqual(@as(u16, 0), snap.status);
+    try testing.expect(!snap.starred);
+    try testing.expect(snap.pinned);
 }
 
 test "requestTruncated covers path, headers and body, not the response" {
@@ -1146,7 +1143,7 @@ test "setError keeps the reason and truncates past error_msg" {
 }
 
 test "finishFailed records status and reason and unpins a held entry" {
-    clearAll();
+    resetForTest();
     const idx = pushAndPin(Entry{ .timestamp = 1 }).?;
     finishFailed(idx, 504, 1000, "no response within 1s");
     const out = getByBackingIndex(idx);

@@ -147,36 +147,42 @@ pub fn acquire(backing_idx: usize) ?*PendingEntry {
 pub fn release(slot: *PendingEntry) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
+    releaseLocked(slot);
+}
+
+fn releaseLocked(slot: *PendingEntry) void {
     slot.active = false;
     slot.backing_index = 0;
 }
 
-/// Block until a decision is stored on the slot, then reset the event and
-/// release the slot. The single proxy-side entry point for waiting on a hold.
+/// Block until a decision is stored, then read it and release the slot together.
 pub fn awaitAndRelease(slot: *PendingEntry) Decision {
     slot.event.waitUncancelable(rt.io());
+    mutex.lockUncancelable(rt.io());
+    defer mutex.unlock(rt.io());
     const d = getDecision(slot);
-    slot.event.reset();
-    release(slot);
+    releaseLocked(slot);
     return d;
 }
 
 /// Resolve a held entry by backing index from the UI side: store the decision
 /// and wake the blocked proxy thread. No-op if no active slot matches.
 pub fn resolve(backing_idx: usize, d: Decision) void {
+    mutex.lockUncancelable(rt.io());
+    defer mutex.unlock(rt.io());
     const slot = findByBackingIndex(backing_idx) orelse return;
     setDecision(slot, d);
 }
 
 /// Store a decision and wake the blocked proxy thread.
 fn setDecision(slot: *PendingEntry, d: Decision) void {
-    slot.decision.store(@intFromEnum(d), .release);
+    slot.decision.store(@backingInt(d), .release);
     slot.event.set(rt.io());
 }
 
 fn getDecision(slot: *PendingEntry) Decision {
     const val = slot.decision.load(.acquire);
-    return @enumFromInt(val);
+    return @fromBackingInt(@intCast(val));
 }
 
 /// Accept all pending intercepted entries (requests and responses).
@@ -184,10 +190,7 @@ pub fn acceptAll() void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
     for (&slots) |*slot| {
-        if (slot.active) {
-            slot.decision.store(@intFromEnum(Decision.accept), .release);
-            slot.event.set(rt.io());
-        }
+        if (slot.active) setDecision(slot, .accept);
     }
 }
 
@@ -196,11 +199,8 @@ pub fn acceptAll() void {
 pub fn dropAll() void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    for (&slots) |*s| {
-        if (s.active) {
-            s.decision.store(@intFromEnum(Decision.drop), .release);
-            s.event.set(rt.io());
-        }
+    for (&slots) |*slot| {
+        if (slot.active) setDecision(slot, .drop);
     }
 }
 
@@ -215,10 +215,8 @@ pub fn getPendingCount() usize {
     return n;
 }
 
-/// Find the intercept slot for a given backing index. Returns null if not found.
+/// Find an active intercept slot while holding the intercept mutex.
 fn findByBackingIndex(backing_idx: usize) ?*PendingEntry {
-    mutex.lockUncancelable(rt.io());
-    defer mutex.unlock(rt.io());
     for (&slots) |*slot| {
         if (slot.active and slot.backing_index == backing_idx) {
             return slot;
@@ -438,7 +436,7 @@ test "dropAll signals all active slots" {
     try std.testing.expectEqual(@as(usize, 1), getPendingCount());
 
     dropAll();
-    try std.testing.expectEqual(@as(u8, @intFromEnum(Decision.drop)), s.decision.load(.acquire));
+    try std.testing.expectEqual(@as(u8, @backingInt(Decision.drop)), s.decision.load(.acquire));
 
     s.event.waitUncancelable(rt.io());
     s.event.reset();

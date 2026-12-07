@@ -698,8 +698,7 @@ fn handleConnection(
 
         // Intercept: hold only a request whose capture is complete, so the TUI edits
         // exactly what will be sent. Anything bigger passes through unheld.
-        var was_intercepted = false;
-        var intercept_backing_idx: usize = 0;
+        var held: ?hold.Hold = null;
         var dec = http_wire.ChunkedDecoder{};
         var probe: ?Probe = null;
         var probe_buf: ?[]u8 = null;
@@ -743,36 +742,28 @@ fn handleConnection(
                 break :hold;
             }
             entry.state = .intercepted;
-            if (hold.begin(&entry, false, start_time)) |h| {
-                was_intercepted = true;
-                intercept_backing_idx = h.index();
+            if (hold.begin(&entry, start_time)) |h| {
                 switch (h.awaitDecision()) {
                     .drop => {
                         h.drop();
                         sslSendError(ssl, 502, "Dropped by intercept");
                         return;
                     },
-                    else => h.accept(), // continue to upstream
+                    .accept => {
+                        h.accept();
+                        held = h;
+                    },
+                    .pending => unreachable,
                 }
             } else {
                 // Ring full of pins, or all intercept slots busy — begin restored the
                 // ring entry to normal; the body is already read, so forward the
                 // capture (complete by construction) as a held request would be.
                 entry.state = .normal;
-                was_intercepted = false;
             }
         }
 
-        const held: ?usize = if (was_intercepted) intercept_backing_idx else null;
-
-        // Ensure intercepted entries are unpinned on any early exit after this point.
-        // Normal completion paths call finishEntry/finishResponseIntercept explicitly,
-        // which set status/duration before unpinning — so this defer only fires for
-        // error exits where the entry would otherwise be pinned forever.
-        defer if (was_intercepted) {
-            const dur = rt.milliTimestamp() - start_time;
-            requests.finishIfDangling(intercept_backing_idx, 502, if (dur > 0) @intCast(dur) else 0);
-        };
+        defer if (held) |h| h.finishIfDangling();
 
         // Connect to upstream (per-request — dev servers may not support keep-alive)
         const is_external = route_result.hostname != null;
@@ -791,13 +782,13 @@ fn handleConnection(
         // is done, so we snapshot the held entry off the lock rather than read it live.
         var fwd_snapshot: ?*requests.Entry = null;
         defer if (fwd_snapshot) |s| std.heap.page_allocator.destroy(s);
-        const fwd_entry: *const requests.Entry = if (was_intercepted) blk: {
+        const fwd_entry: *const requests.Entry = if (held) |h| blk: {
             const s = std.heap.page_allocator.create(requests.Entry) catch {
                 failRequest(ssl, &entry, held, 502, "out of memory");
                 return;
             };
             fwd_snapshot = s;
-            requests.snapshotByBackingIndex(intercept_backing_idx, s);
+            if (!h.snapshot(s)) return;
             break :blk s;
         } else &entry;
 
@@ -814,7 +805,7 @@ fn handleConnection(
         };
         var upstream_failed = false;
         const up_sink = UpstreamSink{ .upstream = upstream, .failed = &upstream_failed };
-        if (was_intercepted) {
+        if (held != null) {
             forwardRequest(up_sink, fwd_entry, fwd_ctx);
         } else if (body_read) {
             forwardRequest(up_sink, &entry, fwd_ctx); // hold skipped; capture is complete
@@ -975,8 +966,8 @@ fn handleConnection(
             const req_dur: u64 = if (upstream_dur > 0) @intCast(upstream_dur) else 0;
 
             // Push or finish the request entry with upstream round-trip time
-            if (was_intercepted) {
-                requests.finishEntry(intercept_backing_idx, entry.status, req_dur, entry.resp_headers[0..entry.resp_headers_len], entry.resp_body[0..entry.resp_body_len]);
+            if (held) |h| {
+                h.finishRequest(&entry, req_dur);
             } else {
                 // Push request entry (copies into ring buffer, so we can reuse entry for response)
                 entry.duration_ms = req_dur;
@@ -987,7 +978,7 @@ fn handleConnection(
             entry.state = .intercepted;
             entry.resp_intercepted = true;
             entry.timestamp = resp_received_time;
-            if (hold.begin(&entry, true, resp_received_time)) |h| {
+            if (hold.begin(&entry, resp_received_time)) |h| {
                 switch (h.awaitDecision()) {
                     .drop => {
                         h.drop();
@@ -998,17 +989,17 @@ fn handleConnection(
                         // Accept — forward the (possibly TUI-edited) response, read off the lock.
                         h.accept();
                         const resp_snap = std.heap.page_allocator.create(requests.Entry) catch {
-                            requests.finishResponseIntercept(h.index(), 0);
+                            h.finishResponse(0);
                             sslSendError(ssl, 502, "Out of memory");
                             return;
                         };
                         defer std.heap.page_allocator.destroy(resp_snap);
-                        requests.snapshotByBackingIndex(h.index(), resp_snap);
+                        if (!h.snapshot(resp_snap)) return;
                         forwardResponseFromEntry(ssl, resp_snap, is_external, config.domain, must_close, has_body, public_host);
 
                         // Duration = hold time only
                         const hold_elapsed = rt.milliTimestamp() - resp_received_time;
-                        requests.finishResponseIntercept(h.index(), if (hold_elapsed > 0) @intCast(hold_elapsed) else 0);
+                        h.finishResponse(if (hold_elapsed > 0) @intCast(hold_elapsed) else 0);
 
                         if (must_close) return;
                         setSocketTimeout(client_sock, .recv, 15);
@@ -1035,14 +1026,8 @@ fn handleConnection(
         const elapsed = rt.milliTimestamp() - start_time;
         entry.duration_ms = if (elapsed > 0) @intCast(elapsed) else 0;
 
-        if (was_intercepted) {
-            requests.finishEntry(
-                intercept_backing_idx,
-                entry.status,
-                entry.duration_ms,
-                entry.resp_headers[0..entry.resp_headers_len],
-                entry.resp_body[0..entry.resp_body_len],
-            );
+        if (held) |h| {
+            h.finishRequest(&entry, entry.duration_ms);
         } else {
             requests.push(entry);
         }
@@ -1503,13 +1488,13 @@ fn sslSendReason(ssl: *ssl_c.SSL, status: u16, reason: []const u8) void {
 
 /// zlodev answered this request itself: tell the client, then record the entry
 /// with `status` and `reason`, finishing the held ring entry if it was intercepted.
-fn failRequest(ssl: *ssl_c.SSL, entry: *requests.Entry, held: ?usize, status: u16, reason: []const u8) void {
+fn failRequest(ssl: *ssl_c.SSL, entry: *requests.Entry, held: ?hold.Hold, status: u16, reason: []const u8) void {
     log.err("component=proxy op=fail_request method={s} uri={s} status={d} reason=\"{s}\"", .{ entry.getMethod(), entry.getPath(), status, reason });
     sslSendReason(ssl, status, reason);
     const elapsed = rt.milliTimestamp() - entry.timestamp;
     const dur: u64 = if (elapsed > 0) @intCast(elapsed) else 0;
-    if (held) |idx| {
-        requests.finishFailed(idx, status, dur, reason);
+    if (held) |h| {
+        h.finishFailed(status, dur, reason);
         return;
     }
     entry.status = status;
@@ -1647,14 +1632,14 @@ fn handleWebSocket(
             entry.resp_headers_len = @intCast(rh_len);
         }
     }
-    const ws_backing_idx = requests.pushAndPin(entry.*) orelse {
+    const ws_id = requests.pushAndPin(entry.*) orelse {
         // All slots pinned, push without pinning
         requests.push(entry.*);
         return;
     };
 
     relayWebSocket(ssl, upstream);
-    requests.unpin(ws_backing_idx);
+    requests.unpin(ws_id);
 }
 
 /// Bidirectional pipe between the TLS client and the upstream socket until

@@ -86,7 +86,6 @@ pub fn buildCurl(entry: *const requests.Entry, domain: []const u8, out: []u8) ?[
     // A command that didn't fit would send something else.
     if (truncated) return null;
     return out[0..pos];
-
 }
 
 /// Pipe text to the platform clipboard tool. False when none is available.
@@ -107,10 +106,10 @@ pub fn copyText(text: []const u8) bool {
     return true;
 }
 
-pub fn copyAsCurl(alloc: std.mem.Allocator, logical: usize, domain: []const u8) CopyResult {
+pub fn copyAsCurl(alloc: std.mem.Allocator, id: requests.EntryId, domain: []const u8) CopyResult {
     _ = alloc; // std.process.spawn no longer takes an allocator
     var entry_copy: requests.Entry = undefined;
-    if (!requests.copyEntry(logical, &entry_copy)) return .missing;
+    if (!requests.copyById(id, &entry_copy)) return .missing;
     const entry = &entry_copy;
     if (entry.requestTruncated()) return .truncated;
 
@@ -173,7 +172,9 @@ test "copyAsCurl refuses a truncated capture" {
     @memcpy(e.method[0..m.len], m);
     e.method_len = m.len;
     requests.push(e);
-    try testing.expectEqual(CopyResult.truncated, copyAsCurl(testing.allocator, requests.getCount() - 1, "dev.lo"));
+    var summaries: [requests.max_entries]requests.Summary = undefined;
+    const count = requests.getSummaries(&summaries);
+    try testing.expectEqual(CopyResult.truncated, copyAsCurl(testing.allocator, summaries[count - 1].id, "dev.lo"));
 }
 
 fn curlEntry(method: []const u8, path: []const u8, headers: []const u8, body: []const u8) requests.Entry {
