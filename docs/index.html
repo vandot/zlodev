@@ -618,10 +618,13 @@
     }
     .step-content .prompt { color: var(--accent); user-select: none; margin-right: 8px; }
     .step-content .comment { color: var(--text-dim); }
+    .step-alt { margin: 24px 0 8px; font-size: 15px; }
+    /* Lines up with the step text: 32px number + 20px gap */
     .quickstart-result {
-      text-align: center;
+      max-width: 580px;
+      margin: 32px auto 0;
+      padding-left: 52px;
       color: var(--text-muted);
-      margin-top: 40px;
       font-size: 15px;
     }
     .quickstart-result code {
@@ -639,8 +642,10 @@
       color: var(--text-muted);
       line-height: 1.7;
       max-width: 640px;
-      margin-bottom: 40px;
+      margin: 0 auto 40px;
+      text-align: center;
     }
+    .section-title:has(+ .section-subtitle) { margin-bottom: 16px; }
 
     /* Details / How it works */
     .details {
@@ -738,6 +743,7 @@
       }
       .step-content .prompt { margin-right: 4px; }
       .step { gap: 12px; }
+      .quickstart-result { padding-left: 44px; }
       .quickstart { padding: 64px 0; }
       footer .container { flex-direction: column; gap: 16px; }
     }
@@ -751,8 +757,8 @@
     .compare-table th { color: var(--text-muted); font-weight: 500; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; }
     .compare-table th:nth-child(2) { color: var(--accent); }
     .compare-table td { color: var(--text); }
-    .cmp-yes { color: var(--green); font-weight: 700; }
-    .cmp-no { color: var(--text-dim); }
+    .compare-table .cmp-yes { color: var(--green); font-weight: 700; }
+    .compare-table .cmp-no { color: var(--text-dim); }
   </style>
 </head>
 <body>
@@ -1023,31 +1029,14 @@
           <h3>Start zlodev with your dev server</h3>
           <pre><span class="prompt">$</span>zlodev start --command="npm run dev"</pre>
           <p style="font-size: 13px; color: var(--text-muted); margin-top: 12px;">zlodev will start your dev server and show logs in a split-pane below the request list. Press <code>l</code> to toggle logs, <code>Tab</code> to switch focus, <code>j</code>/<code>k</code> to scroll, and <code>R</code> to restart.</p>
+          <p class="step-alt">Already running your dev server? Start zlodev on its own:</p>
+          <pre><span class="prompt">$</span>zlodev start</pre>
         </div>
       </div>
     </div>
     <p class="quickstart-result reveal">
       Your app is now at <code>https://dev.lo</code>
     </p>
-    <div style="margin-top: 48px; padding-top: 32px; border-top: 1px solid var(--border);">
-      <p style="font-size: 14px; color: var(--text-muted); margin-bottom: 20px;">Or run your dev server separately:</p>
-      <div class="steps" style="margin-top: 24px;">
-        <div class="step reveal">
-          <div class="step-num">A</div>
-          <div class="step-content">
-            <h3>Start your dev server</h3>
-            <pre><span class="prompt">$</span>npm run dev</pre>
-          </div>
-        </div>
-        <div class="step reveal">
-          <div class="step-num">B</div>
-          <div class="step-content">
-            <h3>Start zlodev</h3>
-            <pre><span class="prompt">$</span>zlodev start</pre>
-          </div>
-        </div>
-      </div>
-    </div>
   </div>
 </section>
 
