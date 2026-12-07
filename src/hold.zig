@@ -3,15 +3,11 @@ const rt = @import("rt.zig");
 const requests = @import("requests.zig");
 const intercept = @import("intercept.zig");
 
-/// A coordinator over a single intercepted entry: it owns both the ring pin and
-/// the intercept slot for the lifetime of an operator hold, so proxy.zig never
-/// drives the acquire/register/wait/reset/release protocol by hand.
-///
-/// Lifecycle: `begin` pins the entry and acquires a slot; `awaitDecision` blocks
-/// until the operator resolves it (and releases the slot on return); then exactly
-/// one of `accept` / `drop` finalizes the ring state for the chosen decision.
+/// Owns one captured Entry through the operator decision and forwarding.
+/// Awaiting the decision releases the intercept slot. A drop releases the
+/// worker pin immediately. An accept retains the pin until forwarding finishes.
 pub const Hold = struct {
-    idx: usize,
+    id: requests.EntryId,
     slot: *intercept.PendingEntry,
     started: i64,
 
@@ -20,21 +16,36 @@ pub const Hold = struct {
         return intercept.awaitAndRelease(self.slot);
     }
 
-    /// Accept: mark the ring entry accepted. The caller still forwards/finishes
-    /// per phase (request continues upstream; response is forwarded then finished).
+    /// Mark the Entry accepted and retain the worker pin for forwarding.
     pub fn accept(self: *const Hold) void {
-        requests.markAccepted(self.idx);
+        requests.markAccepted(self.id);
     }
 
     /// Drop: record how long the entry was held, mark it dropped, and unpin.
     pub fn drop(self: *const Hold) void {
-        requests.markDropped(self.idx, elapsedSince(self.started));
-        requests.unpin(self.idx);
+        requests.markDropped(self.id, elapsedSince(self.started));
     }
 
-    /// Backing index of the held ring entry.
-    pub fn index(self: *const Hold) usize {
-        return self.idx;
+    /// Read the accepted capture, including any operator edits.
+    pub fn snapshot(self: Hold, dest: *requests.Entry) bool {
+        return requests.snapshotPinned(self.id, dest);
+    }
+
+    pub fn finishRequest(self: Hold, entry: *const requests.Entry, duration_ms: u64) void {
+        requests.finishEntry(self.id, entry.status, duration_ms, entry.getRespHeaders(), entry.getRespBody());
+    }
+
+    pub fn finishResponse(self: Hold, duration_ms: u64) void {
+        requests.finishResponseIntercept(self.id, duration_ms);
+    }
+
+    pub fn finishFailed(self: Hold, status: u16, duration_ms: u64, reason: []const u8) void {
+        requests.finishFailed(self.id, status, duration_ms, reason);
+    }
+
+    /// Finalize an accepted request whose forwarding exited early.
+    pub fn finishIfDangling(self: Hold) void {
+        requests.finishIfDangling(self.id, 502, elapsedSince(self.started));
     }
 };
 
@@ -42,14 +53,9 @@ pub const Hold = struct {
 /// an intercept slot. Returns null if the ring is full of pins or every slot is
 /// busy; on the no-slot case the pinned entry is restored to a normal capture so
 /// the caller can fall back to forwarding it untouched.
-pub fn begin(entry: *const requests.Entry, is_response: bool, started: i64) ?Hold {
-    const idx = requests.pushAndPin(entry.*) orelse return null;
-    const slot = intercept.acquire(idx) orelse {
-        if (is_response) requests.releaseResponseHold(idx, 0) else requests.releaseHold(idx);
-        requests.unpin(idx);
-        return null;
-    };
-    return Hold{ .idx = idx, .slot = slot, .started = started };
+pub fn begin(entry: *const requests.Entry, started: i64) ?Hold {
+    const registered = requests.registerHold(entry.*) orelse return null;
+    return .{ .id = registered.id, .slot = registered.slot, .started = started };
 }
 
 fn elapsedSince(t: i64) u64 {
@@ -63,22 +69,59 @@ const testing = std.testing;
 
 test "begin pins and registers; resolve round-trips through awaitDecision" {
     requests.clearAll();
-    const e = requests.Entry{ .timestamp = 1 };
-    const h = begin(&e, false, rt.milliTimestamp()).?;
+    const e = requests.Entry{ .timestamp = 1, .state = .intercepted };
+    const h = begin(&e, rt.milliTimestamp()).?;
 
     // Resolve before awaiting: the event is already set, so awaitDecision returns at once.
-    intercept.resolve(h.index(), .accept);
+    requests.acceptEntry(h.id);
     try testing.expectEqual(intercept.Decision.accept, h.awaitDecision());
+    h.accept();
+    requests.finishEntry(h.id, 200, 0, "", "");
     try testing.expectEqual(@as(usize, 0), intercept.getPendingCount());
 }
 
 test "drop decision finalizes the ring entry" {
     requests.clearAll();
-    const e = requests.Entry{ .timestamp = 1 };
-    const h = begin(&e, true, rt.milliTimestamp() - 5).?;
+    const e = requests.Entry{ .timestamp = 1, .state = .intercepted, .resp_intercepted = true };
+    const h = begin(&e, rt.milliTimestamp() - 5).?;
 
-    intercept.resolve(h.index(), .drop);
+    requests.dropOrDeleteEntry(h.id);
     try testing.expectEqual(intercept.Decision.drop, h.awaitDecision());
     h.drop();
     try testing.expectEqual(@as(usize, 0), intercept.getPendingCount());
+}
+
+test "clear hides accepted history and preserves the worker's edited capture" {
+    requests.clearAll();
+    defer requests.clearAll();
+    const h = begin(&.{ .state = .intercepted }, 0).?;
+    var snapshot: requests.Entry = undefined;
+    const editor = requests.editHeld(h.id, &snapshot).?;
+    try testing.expect(editor.commitRequest("GET", "/edited", "", ""));
+    editor.accept();
+    try testing.expectEqual(intercept.Decision.accept, h.awaitDecision());
+    h.accept();
+    defer requests.finishIfDangling(h.id, 502, 0);
+
+    requests.clearAll();
+    for (0..requests.max_entries) |_| requests.push(.{});
+    try testing.expect(!requests.copyById(h.id, &snapshot));
+    try testing.expect(requests.snapshotPinned(h.id, &snapshot));
+    try testing.expectEqualStrings("/edited", snapshot.getPath());
+    try testing.expectEqual(requests.max_entries - 1, requests.getCount());
+
+    requests.finishEntry(h.id, 200, 1, "", "");
+    try testing.expect(!requests.snapshotPinned(h.id, &snapshot));
+    try testing.expectEqual(requests.max_entries - 1, requests.getCount());
+}
+
+test "clear drops a registered Hold and its worker releases the pin" {
+    requests.clearAll();
+    const h = begin(&.{ .state = .intercepted }, 0).?;
+    requests.clearAll();
+    try testing.expectEqual(intercept.Decision.drop, h.awaitDecision());
+    h.drop();
+    var snapshot: requests.Entry = undefined;
+    try testing.expect(!requests.snapshotPinned(h.id, &snapshot));
+    try testing.expectEqual(@as(usize, 0), requests.getCount());
 }
