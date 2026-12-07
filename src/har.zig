@@ -2,12 +2,18 @@ const std = @import("std");
 const rt = @import("rt.zig");
 const requests = @import("requests.zig");
 
-/// Reads the ring one entry at a time under its lock (see requests.copyEntry).
+/// Capture export membership once and resolve each Entry by its stable ID.
 const RingSource = struct {
-    i: usize = 0,
-    fn next(self: *RingSource, dest: *requests.Entry) bool {
-        if (!requests.copyEntry(self.i, dest)) return false;
-        self.i += 1;
+    remaining: []const requests.Summary,
+
+    fn init(buf: []requests.Summary) RingSource {
+        return .{ .remaining = buf[0..requests.getSummaries(buf)] };
+    }
+
+    fn next(self: *RingSource, dest: *requests.Entry) !bool {
+        if (self.remaining.len == 0) return false;
+        if (!requests.copyById(self.remaining[0].id, dest)) return error.EntryExpired;
+        self.remaining = self.remaining[1..];
         return true;
     }
 };
@@ -15,11 +21,14 @@ const RingSource = struct {
 /// Export captured requests as a HAR file in the current dir. `redact` hides
 /// cookie and auth header values. Writes the filename to fname_out.
 pub fn exportHar(version: []const u8, domain: []const u8, redact: bool, fname_out: *[64]u8) ?usize {
-    var src = RingSource{};
+    const allocator = std.heap.page_allocator;
+    const summaries = allocator.alloc(requests.Summary, requests.max_entries) catch return null;
+    defer allocator.free(summaries);
+    var src = RingSource.init(summaries);
     return exportHarFrom(&src, version, domain, redact, fname_out);
 }
 
-/// Write the entries `src.next(*Entry) bool` yields as a HAR file. Returns the
+/// Write the entries `src.next(*Entry) !bool` yields as a HAR file. Returns the
 /// filename length in fname_out, or null on failure.
 pub fn exportHarFrom(src: anytype, version: []const u8, domain: []const u8, redact: bool, fname_out: *[64]u8) ?usize {
     // Generate filename with timestamp
@@ -40,8 +49,18 @@ pub fn exportHarFrom(src: anytype, version: []const u8, domain: []const u8, reda
         day_secs.getSecondsIntoMinute(),
     }) catch return null;
 
-    const file = std.Io.Dir.cwd().createFile(rt.io(), fname, .{}) catch return null;
-    defer file.close(rt.io());
+    exportHarTo(.cwd(), fname, src, version, domain, redact) catch return null;
+    return fname.len;
+}
+
+fn exportHarTo(dir: std.Io.Dir, name: []const u8, src: anytype, version: []const u8, domain: []const u8, redact: bool) !void {
+    var output = try dir.createFileAtomic(rt.io(), name, .{ .replace = true });
+    defer output.deinit(rt.io());
+    try writeHar(output.file, src, version, domain, redact);
+    try output.replace(rt.io());
+}
+
+fn writeHar(file: std.Io.File, src: anytype, version: []const u8, domain: []const u8, redact: bool) !void {
     const wr = struct {
         fn writeAll(f: std.Io.File, data: []const u8) !void {
             try f.writeStreamingAll(rt.io(), data);
@@ -51,16 +70,16 @@ pub fn exportHarFrom(src: anytype, version: []const u8, domain: []const u8, reda
         }
     };
 
-    wr.writeAll(file, "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"zlodev\",\"version\":\"") catch return null;
-    writeJsonEscapedFile(file, version) catch return null;
-    wr.writeAll(file, "\"},\"entries\":[") catch return null;
+    try wr.writeAll(file, "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"zlodev\",\"version\":\"");
+    try writeJsonEscapedFile(file, version);
+    try wr.writeAll(file, "\"},\"entries\":[");
 
-    const entry = std.heap.page_allocator.create(requests.Entry) catch return null;
+    const entry = try std.heap.page_allocator.create(requests.Entry);
     defer std.heap.page_allocator.destroy(entry);
 
     var fi: usize = 0;
-    while (src.next(entry)) : (fi += 1) {
-        if (fi > 0) wr.writeByte(file, ',') catch return null;
+    while (try src.next(entry)) : (fi += 1) {
+        if (fi > 0) try wr.writeByte(file, ',');
 
         // startedDateTime
         const ts_s: u64 = if (entry.timestamp > 0) @intCast(@divTrunc(entry.timestamp, 1000)) else 0;
@@ -73,76 +92,75 @@ pub fn exportHarFrom(src: anytype, version: []const u8, domain: []const u8, reda
 
         var dt_buf: [32]u8 = undefined;
         const dt = std.fmt.bufPrint(&dt_buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
-            yd.year, md.month.numeric(), md.day_index + 1,
-            ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(), ts_ms,
+            yd.year,              md.month.numeric(),      md.day_index + 1,
+            ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+            ts_ms,
         }) catch "1970-01-01T00:00:00.000Z";
 
-        wr.writeAll(file, "{\"startedDateTime\":\"") catch return null;
-        wr.writeAll(file, dt) catch return null;
-        wr.writeAll(file, "\",\"time\":") catch return null;
+        try wr.writeAll(file, "{\"startedDateTime\":\"");
+        try wr.writeAll(file, dt);
+        try wr.writeAll(file, "\",\"time\":");
         var time_buf: [20]u8 = undefined;
-        wr.writeAll(file, std.fmt.bufPrint(&time_buf, "{d}", .{entry.duration_ms}) catch "0") catch return null;
+        try wr.writeAll(file, std.fmt.bufPrint(&time_buf, "{d}", .{entry.duration_ms}) catch "0");
 
         // Request
-        wr.writeAll(file, ",\"request\":{\"method\":\"") catch return null;
-        wr.writeAll(file, entry.getMethod()) catch return null;
-        wr.writeAll(file, "\",\"url\":\"https://") catch return null;
-        writeJsonEscapedFile(file, domain) catch return null;
-        writeJsonEscapedFile(file, entry.getPath()) catch return null;
-        wr.writeAll(file, "\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"queryString\":[],\"headersSize\":-1,\"bodySize\":") catch return null;
+        try wr.writeAll(file, ",\"request\":{\"method\":\"");
+        try wr.writeAll(file, entry.getMethod());
+        try wr.writeAll(file, "\",\"url\":\"https://");
+        try writeJsonEscapedFile(file, domain);
+        try writeJsonEscapedFile(file, entry.getPath());
+        try wr.writeAll(file, "\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"queryString\":[],\"headersSize\":-1,\"bodySize\":");
         var bs_buf: [20]u8 = undefined;
-        wr.writeAll(file, std.fmt.bufPrint(&bs_buf, "{d}", .{@max(entry.req_body_total, entry.req_body_len)}) catch "0") catch return null;
+        try wr.writeAll(file, std.fmt.bufPrint(&bs_buf, "{d}", .{@max(entry.req_body_total, entry.req_body_len)}) catch "0");
 
         // Request headers
-        wr.writeAll(file, ",\"headers\":[") catch return null;
-        writeHeadersJsonFile(file, entry.getReqHeaders(), redact) catch return null;
-        wr.writeByte(file, ']') catch return null;
+        try wr.writeAll(file, ",\"headers\":[");
+        try writeHeadersJsonFile(file, entry.getReqHeaders(), redact);
+        try wr.writeByte(file, ']');
 
         // Request body (postData)
         const req_body = entry.getReqBody();
         if (req_body.len > 0) {
-            wr.writeAll(file, ",\"postData\":{\"mimeType\":\"\",\"text\":\"") catch return null;
-            writeJsonEscapedFile(file, req_body) catch return null;
-            wr.writeAll(file, "\"}") catch return null;
+            try wr.writeAll(file, ",\"postData\":{\"mimeType\":\"\",\"text\":\"");
+            try writeJsonEscapedFile(file, req_body);
+            try wr.writeAll(file, "\"}");
         }
-        wr.writeByte(file, '}') catch return null;
+        try wr.writeByte(file, '}');
 
         // Response
-        wr.writeAll(file, ",\"response\":{\"status\":") catch return null;
+        try wr.writeAll(file, ",\"response\":{\"status\":");
         var st_buf: [6]u8 = undefined;
-        wr.writeAll(file, std.fmt.bufPrint(&st_buf, "{d}", .{entry.status}) catch "0") catch return null;
-        wr.writeAll(file, ",\"statusText\":\"\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":") catch return null;
+        try wr.writeAll(file, std.fmt.bufPrint(&st_buf, "{d}", .{entry.status}) catch "0");
+        try wr.writeAll(file, ",\"statusText\":\"\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":");
         var rbs_buf: [20]u8 = undefined;
-        wr.writeAll(file, std.fmt.bufPrint(&rbs_buf, "{d}", .{@max(entry.resp_body_total, entry.resp_body_len)}) catch "0") catch return null;
+        try wr.writeAll(file, std.fmt.bufPrint(&rbs_buf, "{d}", .{@max(entry.resp_body_total, entry.resp_body_len)}) catch "0");
 
         // Response headers
-        wr.writeAll(file, ",\"headers\":[") catch return null;
-        writeHeadersJsonFile(file, entry.getRespHeaders(), redact) catch return null;
-        wr.writeByte(file, ']') catch return null;
+        try wr.writeAll(file, ",\"headers\":[");
+        try writeHeadersJsonFile(file, entry.getRespHeaders(), redact);
+        try wr.writeByte(file, ']');
 
         // Response content
-        wr.writeAll(file, ",\"content\":{\"size\":") catch return null;
-        wr.writeAll(file, std.fmt.bufPrint(&rbs_buf, "{d}", .{entry.resp_body_len}) catch "0") catch return null;
-        wr.writeAll(file, ",\"mimeType\":\"\",\"text\":\"") catch return null;
-        writeJsonEscapedFile(file, entry.getRespBody()) catch return null;
-        wr.writeAll(file, "\"}}") catch return null;
+        try wr.writeAll(file, ",\"content\":{\"size\":");
+        try wr.writeAll(file, std.fmt.bufPrint(&rbs_buf, "{d}", .{entry.resp_body_len}) catch "0");
+        try wr.writeAll(file, ",\"mimeType\":\"\",\"text\":\"");
+        try writeJsonEscapedFile(file, entry.getRespBody());
+        try wr.writeAll(file, "\"}}");
 
         const cut = entry.requestTruncated() or entry.resp_body_truncated or entry.resp_headers_truncated;
         if (entry.error_len > 0 or cut) {
-            wr.writeAll(file, ",\"comment\":\"zlodev: ") catch return null;
-            if (entry.error_len > 0) writeJsonEscapedFile(file, entry.getError()) catch return null;
-            if (entry.error_len > 0 and cut) wr.writeAll(file, "; ") catch return null;
-            if (cut) wr.writeAll(file, "captured copy truncated") catch return null;
-            wr.writeByte(file, '"') catch return null;
+            try wr.writeAll(file, ",\"comment\":\"zlodev: ");
+            if (entry.error_len > 0) try writeJsonEscapedFile(file, entry.getError());
+            if (entry.error_len > 0 and cut) try wr.writeAll(file, "; ");
+            if (cut) try wr.writeAll(file, "captured copy truncated");
+            try wr.writeByte(file, '"');
         }
 
         // Timings + cache
-        wr.writeAll(file, ",\"cache\":{},\"timings\":{\"send\":-1,\"wait\":-1,\"receive\":-1}}") catch return null;
+        try wr.writeAll(file, ",\"cache\":{},\"timings\":{\"send\":-1,\"wait\":-1,\"receive\":-1}}");
     }
 
-    wr.writeAll(file, "]}}") catch return null;
-
-    return fname.len;
+    try wr.writeAll(file, "]}}");
 }
 
 fn writeJsonEscapedFile(f: std.Io.File, data: []const u8) !void {
@@ -234,7 +252,7 @@ fn headersToString(input: []const u8, buf: []u8) ![]const u8 {
 const SliceSource = struct {
     entries: []const requests.Entry,
     i: usize = 0,
-    fn next(self: *SliceSource, dest: *requests.Entry) bool {
+    fn next(self: *SliceSource, dest: *requests.Entry) !bool {
         if (self.i >= self.entries.len) return false;
         dest.* = self.entries[self.i];
         self.i += 1;
@@ -457,6 +475,60 @@ test "exportHarFrom stops when the source runs out" {
     const content = try std.Io.Dir.cwd().readFileAlloc(rt.io(), fname, testing.allocator, .limited(1024 * 1024));
     defer testing.allocator.free(content);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, content, "\"startedDateTime\""));
+}
+
+test "HAR export excludes Entries that arrive after the snapshot" {
+    requests.clearAll();
+    defer requests.clearAll();
+    requests.push(.{ .status = 200 });
+    var summaries: [requests.max_entries]requests.Summary = undefined;
+    var src = RingSource.init(&summaries);
+    requests.push(.{ .status = 201 });
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try exportHarTo(tmp.dir, "capture.har", &src, "test", "dev.lo", true);
+    const data = try tmp.dir.readFileAlloc(rt.io(), "capture.har", testing.allocator, .limited(4096));
+    defer testing.allocator.free(data);
+    try testing.expect(std.mem.indexOf(u8, data, "\"status\":200") != null);
+    try testing.expect(std.mem.indexOf(u8, data, "\"status\":201") == null);
+}
+
+test "ring wrap during HAR export preserves the previous file and discards the partial write" {
+    const WrappingSource = struct {
+        src: RingSource,
+        wrote_first: bool = false,
+
+        fn next(self: *@This(), dest: *requests.Entry) !bool {
+            if (self.wrote_first) {
+                for (0..requests.max_entries) |_| requests.push(.{ .status = 201 });
+            }
+            const found = try self.src.next(dest);
+            self.wrote_first = found;
+            return found;
+        }
+    };
+
+    requests.clearAll();
+    defer requests.clearAll();
+    requests.push(.{ .status = 200 });
+    requests.push(.{ .status = 202 });
+    var summaries: [requests.max_entries]requests.Summary = undefined;
+    var src = WrappingSource{ .src = RingSource.init(&summaries) };
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const previous = "{\"log\":{\"version\":\"1.2\",\"entries\":[]}}";
+    try tmp.dir.writeFile(rt.io(), .{ .sub_path = "capture.har", .data = previous });
+    try testing.expectError(error.EntryExpired, exportHarTo(tmp.dir, "capture.har", &src, "test", "dev.lo", true));
+    try testing.expect(src.wrote_first);
+
+    var buf: [128]u8 = undefined;
+    const data = try tmp.dir.readFile(rt.io(), "capture.har", &buf);
+    try testing.expectEqualStrings(previous, data);
+    var iter = tmp.dir.iterate();
+    try testing.expectEqualStrings("capture.har", (try iter.next(rt.io())).?.name);
+    try testing.expect((try iter.next(rt.io())) == null);
 }
 
 test "writeHeadersJsonFile redacts secrets written without a space after the colon" {
