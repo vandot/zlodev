@@ -9,6 +9,38 @@ const binary_path = switch (builtin.os.tag) {
 
 const hostname_max = if (builtin.os.tag == .windows) 256 else std.posix.HOST_NAME_MAX;
 
+test "DNS-only startup rejects proxy options from the CLI and config file" {
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, binary_path, testing.allocator);
+    defer testing.allocator.free(binary);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cases = [_]struct { flag: []const u8, config: []const u8 }{
+        .{ .flag = "--bind=0.0.0.0", .config = "bind=0.0.0.0\n" },
+        .{ .flag = "--no-tui", .config = "no-tui\n" },
+        .{ .flag = "--max-body=10M", .config = "max-body=10M\n" },
+        .{ .flag = "--timeout=30", .config = "timeout=30\n" },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = ".zlodev", .data = "" });
+        try expectDnsOnlyConflict(tmp.dir, &.{ binary, "start", "--dns", case.flag });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = ".zlodev", .data = case.config });
+        try expectDnsOnlyConflict(tmp.dir, &.{ binary, "start", "--dns" });
+    }
+}
+
+fn expectDnsOnlyConflict(cwd: std.Io.Dir, argv: []const []const u8) !void {
+    const result = try std.process.run(testing.allocator, testing.io, .{
+        .argv = argv,
+        .cwd = .{ .dir = cwd },
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } },
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
+    try testing.expectEqualStrings("--dns cannot be combined with other start options\n", result.stderr);
+}
+
 fn runCmd(argv: []const []const u8) !std.process.Child.Term {
     var child = try std.process.spawn(testing.io, .{ .argv = argv, .stdin = .ignore });
     return child.wait(testing.io);
