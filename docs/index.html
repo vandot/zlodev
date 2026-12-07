@@ -1312,7 +1312,7 @@ document.addEventListener('keydown', function(e) {
     if (last) {
       var e = last.entry;
       if (last.kind === 'drop') return 'Dropped. Your server never saw it, and the browser got a 502.';
-      if (e.status === 201 && JSON.parse(e.resp).total < 0) return 'Your server accepted an order for -5 keyboards. Good thing you checked.';
+      if (e.status === 201 && JSON.parse(e.resp).total < 0) return 'Your server accepted a quantity of ' + JSON.parse(e.resp).qty + '. Good thing you checked.';
       if (last.kind === 'edited') return 'Your server got the edited request and answered ' + e.status + '.';
       return 'Sent on unchanged.';
     }
