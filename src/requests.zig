@@ -413,17 +413,19 @@ pub fn acceptEntry(id: EntryId) void {
     if (e.state == .intercepted) intercept.resolve(id.slot, .accept);
 }
 
-pub fn dropOrDeleteEntry(id: EntryId) void {
+/// Drop a held Entry, or delete a settled one. Returns true only when it was deleted.
+pub fn dropOrDeleteEntry(id: EntryId) bool {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    const e = findVisibleLocked(id) orelse return;
+    const e = findVisibleLocked(id) orelse return false;
     if (e.state == .intercepted) {
         intercept.resolve(id.slot, .drop);
-    } else {
-        e.state = .deleted;
-        e.starred = false;
-        live_count -= 1;
+        return false;
     }
+    e.state = .deleted;
+    e.starred = false;
+    live_count -= 1;
+    return true;
 }
 
 /// Hide history immediately. A worker retains its capture until releasing its pin.
@@ -654,7 +656,7 @@ test "remove marks entry as deleted" {
 
     // Remove first entry (backing index via idAt)
     const idx = idAt(0) orelse return error.TestUnexpectedResult;
-    dropOrDeleteEntry(idx);
+    _ = dropOrDeleteEntry(idx);
 
     try testing.expectEqual(@as(usize, 1), getCount());
     // testEntry(0) should now be /b (skips deleted)
@@ -775,7 +777,7 @@ test "idAt skips deleted" {
 
     // Delete /b (logical index 1)
     const b_idx = idAt(1) orelse return error.TestUnexpectedResult;
-    dropOrDeleteEntry(b_idx);
+    _ = dropOrDeleteEntry(b_idx);
 
     // Logical 0 = /a, logical 1 = /c (skipped deleted /b)
     const idx0 = idAt(0) orelse return error.TestUnexpectedResult;
@@ -795,7 +797,7 @@ test "getSummaries skips deleted entries" {
 
     // Delete /b
     const idx = idAt(1) orelse return error.TestUnexpectedResult;
-    dropOrDeleteEntry(idx);
+    _ = dropOrDeleteEntry(idx);
 
     var buf: [10]Summary = undefined;
     const n = getSummaries(&buf);
@@ -1102,7 +1104,7 @@ test "a stale Entry ID and editor cannot act on a reused slot" {
     try testing.expect(!copyById(old, &snap));
     try testing.expect(!editor.commitRequest("PUT", "/stale", "", ""));
     toggleStar(old);
-    dropOrDeleteEntry(old);
+    _ = dropOrDeleteEntry(old);
     finishEntry(old, 502, 0, "", "");
     try testing.expect(copyById(replacement.id, &snap));
     try testing.expectEqualStrings("", snap.getPath());

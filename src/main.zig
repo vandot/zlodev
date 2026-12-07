@@ -143,6 +143,19 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    // Checked before the config is merged in, so the error can say where the option came from.
+    const cli_dns_conflict = firstDnsConflict(.{
+        .port = port_set,
+        .bind = bind_explicit,
+        .@"no-tui" = no_tui,
+        .@"max-body" = max_body_set,
+        .timeout = timeout_set,
+        .route = route_count > 0,
+        .@"insecure-upstream" = insecure_upstream,
+        .share = share_on,
+        .command = command_str != null,
+    });
+
     // Read config file for start command — config values are defaults, CLI args override
     if (command == .start) {
         const cfg_path = config_path orelse ".zlodev";
@@ -184,14 +197,24 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // When using --dns with start, no other options apply
+    // When using --dns with start, no proxy options apply
     if (command == .start and dns_only) {
-        if (share_on) {
-            std.debug.print("--share cannot be combined with --dns\n", .{});
+        if (cli_dns_conflict) |name| {
+            std.debug.print("--dns cannot be combined with --{s}\n", .{name});
             std.process.exit(1);
         }
-        if (port_set or bind_explicit or no_tui or max_body_set or timeout_set or route_count > 0 or insecure_upstream) {
-            std.debug.print("--dns cannot be combined with other start options\n", .{});
+        if (firstDnsConflict(.{
+            .port = port_set,
+            .bind = bind_explicit,
+            .@"no-tui" = no_tui,
+            .@"max-body" = max_body_set,
+            .timeout = timeout_set,
+            .route = route_count > 0,
+            .@"insecure-upstream" = insecure_upstream,
+            .share = share_on,
+            .command = command_str != null,
+        })) |name| {
+            std.debug.print("--dns cannot be combined with '{s}' from {s}\n", .{ name, config_path orelse ".zlodev" });
             std.process.exit(1);
         }
     }
@@ -854,6 +877,25 @@ fn printHelp() void {
         \\Value options also accept a space: --port 3000
         \\
     , .{version});
+}
+
+/// Name of the first field that is set. Fields are named after the start options
+/// that --dns rejects.
+fn firstDnsConflict(set: struct {
+    port: bool,
+    bind: bool,
+    @"no-tui": bool,
+    @"max-body": bool,
+    timeout: bool,
+    route: bool,
+    @"insecure-upstream": bool,
+    share: bool,
+    command: bool,
+}) ?[]const u8 {
+    inline for (comptime std.meta.fieldNames(@TypeOf(set))) |name| {
+        if (@field(set, name)) return name;
+    }
+    return null;
 }
 
 /// Value of a value flag, from `--flag=value` or the next argument; exits 1 when
