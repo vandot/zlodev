@@ -55,12 +55,10 @@ pub fn main(init: std.process.Init) !void {
     var port_set = false;
     var target_port: u16 = 3000;
     var bind_addr: []const u8 = "0.0.0.0";
-    var bind_set = false;
     // Set when -b/--bind or a config `bind=` chose the address; otherwise the
     // default 0.0.0.0 (needed for sudo-less :80/:443 on macOS) serves loopback only.
     var bind_explicit = false;
     var no_tui: bool = false;
-    var no_tui_set = false;
     var insecure_upstream = false;
     var share_on = false;
     var dns_only: bool = false;
@@ -100,7 +98,6 @@ pub fn main(init: std.process.Init) !void {
             port_set = true;
         } else if (takeFlag(arg, "-b", "--bind", &args)) |val| {
             bind_addr = val;
-            bind_set = true;
             bind_explicit = true;
         } else if (takeFlag(arg, null, "--max-body", &args)) |val| {
             max_body = cli.parseSize(val) orelse {
@@ -120,7 +117,6 @@ pub fn main(init: std.process.Init) !void {
             config_path = val;
         } else if (std.mem.eql(u8, arg, "--no-tui")) {
             no_tui = true;
-            no_tui_set = true;
         } else if (std.mem.eql(u8, arg, "--insecure-upstream")) {
             insecure_upstream = true;
         } else if (std.mem.eql(u8, arg, "--share")) {
@@ -155,25 +151,24 @@ pub fn main(init: std.process.Init) !void {
                 target_port = p;
                 port_set = true;
             };
-            if (!bind_set) {
-                if (cfg.bind) |b| {
+            if (cfg.bind) |b| {
+                if (bind_explicit) {
+                    allocator.free(b);
+                } else {
                     bind_addr = b;
                     bind_explicit = true;
                 }
-            } else {
-                // CLI override used — free config bind if allocated
-                if (cfg.bind) |b| {
-                    allocator.free(b);
-                }
             }
-            if (!no_tui_set and cfg.no_tui) no_tui = true;
+            no_tui = no_tui or cfg.no_tui;
             if (cfg.insecure_upstream) insecure_upstream = true;
             if (cfg.share) share_on = true;
             if (!max_body_set) if (cfg.max_body) |mb| {
                 max_body = mb;
+                max_body_set = true;
             };
             if (!timeout_set) if (cfg.timeout) |t| {
                 timeout_s = t;
+                timeout_set = true;
             };
             if (cfg.local) local = true;
             if (cfg.dns) dns_only = true;
@@ -195,7 +190,7 @@ pub fn main(init: std.process.Init) !void {
             std.debug.print("--share cannot be combined with --dns\n", .{});
             std.process.exit(1);
         }
-        if (port_set or bind_set or no_tui_set or max_body_set or timeout_set or route_count > 0 or insecure_upstream) {
+        if (port_set or bind_explicit or no_tui or max_body_set or timeout_set or route_count > 0 or insecure_upstream) {
             std.debug.print("--dns cannot be combined with other start options\n", .{});
             std.process.exit(1);
         }
