@@ -756,9 +756,9 @@ fn handleConnection(
                     .pending => unreachable,
                 }
             } else {
-                // Ring full of pins, or all intercept slots busy — begin restored the
-                // ring entry to normal; the body is already read, so forward the
-                // capture (complete by construction) as a held request would be.
+                // Ring full of pins, or all intercept slots busy: nothing was published.
+                // The body is already read, so forward the capture (complete by
+                // construction) as a held request would be; it is recorded when finished.
                 entry.state = .normal;
             }
         }
@@ -1007,8 +1007,8 @@ fn handleConnection(
                     },
                 }
             } else {
-                // Ring full of pins, or all slots busy — begin restored any pushed
-                // entry to a normal capture; forward the buffered response untouched.
+                // Ring full of pins, or all slots busy: nothing was published. The request
+                // entry already has this response, so just forward it untouched.
                 entry.state = .normal;
                 entry.resp_intercepted = false;
             }

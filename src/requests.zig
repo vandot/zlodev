@@ -187,41 +187,45 @@ pub fn pushAndPin(entry: Entry) ?EntryId {
     return pushLocked(entry, true);
 }
 
-fn pushLocked(entry: Entry, pinned: bool) ?EntryId {
-    for (0..max_entries) |_| {
-        const slot = write_pos;
+/// The slot the next push will overwrite, or null when every slot is pinned or starred.
+fn nextSlotLocked() ?usize {
+    for (0..max_entries) |i| {
+        const slot = (write_pos + i) % max_entries;
         const current = &entries_backing[slot];
-        write_pos = (write_pos + 1) % max_entries;
-        if (current.pinned or current.starred) continue;
-        if (count < max_entries) {
-            count += 1;
-        } else if (current.state != .deleted) {
-            live_count -= 1;
-        }
-        current.* = entry;
-        current.pinned = pinned;
-        live_count += 1;
-        last_generation += 1;
-        generations[slot] = last_generation;
-        return .{ .slot = slot, .generation = last_generation };
+        if (!current.pinned and !current.starred) return slot;
     }
     return null;
 }
 
-/// Publish and register the Hold together so Clear History cannot miss it.
+fn pushLocked(entry: Entry, pinned: bool) ?EntryId {
+    return publishLocked(nextSlotLocked() orelse return null, entry, pinned);
+}
+
+fn publishLocked(slot: usize, entry: Entry, pinned: bool) EntryId {
+    const current = &entries_backing[slot];
+    write_pos = (slot + 1) % max_entries;
+    if (count < max_entries) {
+        count += 1;
+    } else if (current.state != .deleted) {
+        live_count -= 1;
+    }
+    current.* = entry;
+    current.pinned = pinned;
+    live_count += 1;
+    last_generation += 1;
+    generations[slot] = last_generation;
+    return .{ .slot = slot, .generation = last_generation };
+}
+
+/// Publish and register the Hold together so Clear History cannot miss it. The
+/// intercept slot comes first: without one, nothing is published or evicted, and
+/// the caller records the capture itself.
 pub fn registerHold(entry: Entry) ?struct { id: EntryId, slot: *intercept.PendingEntry } {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
-    const id = pushLocked(entry, true) orelse return null;
-    const slot = intercept.acquire(id.slot) orelse {
-        const stored = &entries_backing[id.slot];
-        stored.state = .normal;
-        if (stored.resp_intercepted) stored.duration_ms = 0;
-        stored.resp_intercepted = false;
-        stored.pinned = false;
-        return null;
-    };
-    return .{ .id = id, .slot = slot };
+    const ring_slot = nextSlotLocked() orelse return null;
+    const slot = intercept.acquire(ring_slot) orelse return null;
+    return .{ .id = publishLocked(ring_slot, entry, true), .slot = slot };
 }
 
 fn getByBackingIndex(id: EntryId) *Entry {
