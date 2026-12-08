@@ -1,5 +1,6 @@
 const std = @import("std");
 const rt = @import("rt.zig");
+const compat = @import("compat.zig");
 const win32 = @import("win32.zig");
 const builtin = @import("builtin");
 const vaxis = @import("vaxis");
@@ -400,6 +401,7 @@ const TuiState = struct {
     logs_scroll: usize = 0,
     logs_autoscroll: bool = true,
     view: View = .list,
+    time_mode: TimeMode = .clock,
     detail_scroll: usize = 0,
     detail_id: ?requests.EntryId = null,
     detail_truncated: bool = false,
@@ -438,6 +440,9 @@ const TuiState = struct {
         self.detail_scroll = 0;
     }
 };
+
+/// What the list's time column shows; `t` switches.
+const TimeMode = enum { clock, relative };
 
 const KeyResult = enum { none, quit };
 
@@ -578,6 +583,8 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
                 requests.acceptEntry((st.selected() orelse return .none).id);
             if (key.matches('A', .{}))
                 intercept.acceptAll();
+            if (key.matches('t', .{}))
+                st.time_mode = if (st.time_mode == .clock) .relative else .clock;
             if (key.matches('C', .{}))
                 requests.clearAll();
             if (key.matches('*', .{})) {
@@ -934,7 +941,7 @@ pub fn run(alloc: std.mem.Allocator, domain: []const u8, target_port: u16, route
                         st.scroll_offset = st.cursor - req_h + 1;
                     }
                     // Pass req_win with start_row=0 (drawing relative to the child window), draw_footer=false
-                    drawRequests(req_win, st.summaries[0..st.summary_count], &st.filter_map, st.filtered_count, 0, st.scroll_offset, st.cursor, st.req_autoscroll, st.show_help, st.search_mode, search_term, st.intercept_mode, st.intercept_buf[0..st.intercept_len], false, has_command);
+                    drawRequests(req_win, st.summaries[0..st.summary_count], &st.filter_map, st.filtered_count, 0, st.scroll_offset, st.cursor, st.req_autoscroll, st.show_help, st.search_mode, search_term, st.intercept_mode, st.intercept_buf[0..st.intercept_len], false, has_command, st.time_mode);
 
                     // Logs border + pane
                     const logs_border_y = req_start + req_h;
@@ -961,7 +968,7 @@ pub fn run(alloc: std.mem.Allocator, domain: []const u8, target_port: u16, route
                     } else if (st.cursor >= st.scroll_offset + available_rows) {
                         st.scroll_offset = st.cursor - available_rows + 1;
                     }
-                    drawRequests(win, st.summaries[0..st.summary_count], &st.filter_map, st.filtered_count, header_rows, st.scroll_offset, st.cursor, st.req_autoscroll, st.show_help, st.search_mode, search_term, st.intercept_mode, st.intercept_buf[0..st.intercept_len], true, has_command);
+                    drawRequests(win, st.summaries[0..st.summary_count], &st.filter_map, st.filtered_count, header_rows, st.scroll_offset, st.cursor, st.req_autoscroll, st.show_help, st.search_mode, search_term, st.intercept_mode, st.intercept_buf[0..st.intercept_len], true, has_command, st.time_mode);
                 }
             },
             .detail => {
@@ -1185,6 +1192,7 @@ fn drawRequests(
     iterm: []const u8,
     draw_footer: bool,
     has_cmd: bool,
+    time_mode: TimeMode,
 ) void {
     if (filtered_count == 0) {
         const msg = if (search_term.len > 0) "no matching requests" else "no requests yet";
@@ -1224,7 +1232,7 @@ fn drawRequests(
             });
         }
 
-        drawRequestLine(win, row, entry, selected);
+        drawRequestLine(win, row, entry, selected, time_mode);
     }
 
     if (draw_footer) {
@@ -1237,7 +1245,27 @@ fn drawRequests(
     }
 }
 
-fn drawRequestLine(win: vaxis.Window, row: u16, entry: *const requests.Summary, selected: bool) void {
+/// Age such as "12s ago", in the largest whole unit, or empty when unknown.
+fn agoText(buf: *[8]u8, timestamp_ms: i64, now_ms: i64) []const u8 {
+    if (timestamp_ms <= 0) return "";
+    const secs: u64 = @intCast(@divFloor(@max(now_ms - timestamp_ms, 0), 1000));
+    if (secs < 60) return std.fmt.bufPrint(buf, "{d}s ago", .{secs}) catch "";
+    if (secs < 3600) return std.fmt.bufPrint(buf, "{d}m ago", .{secs / 60}) catch "";
+    if (secs < 86400) return std.fmt.bufPrint(buf, "{d}h ago", .{secs / 3600}) catch "";
+    return std.fmt.bufPrint(buf, "{d}d ago", .{secs / 86400}) catch "";
+}
+
+/// Below this width the list drops its time column.
+const time_column_min_width = 90;
+
+/// Local wall-clock time as HH:MM:SS, or empty when unknown.
+fn clockText(buf: *[8]u8, timestamp_ms: i64) []const u8 {
+    if (timestamp_ms <= 0) return "";
+    const tm = compat.localTime(timestamp_ms) orelse return "";
+    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(tm.hour)), @as(u8, @intCast(tm.min)), @as(u8, @intCast(tm.sec)) }) catch "";
+}
+
+fn drawRequestLine(win: vaxis.Window, row: u16, entry: *const requests.Summary, selected: bool, time_mode: TimeMode) void {
     const dim: vaxis.Color = .{ .rgb = .{ 0x6e, 0x76, 0x81 } };
     const bg: vaxis.Color = if (selected) .{ .rgb = .{ 0x1c, 0x2b, 0x3a } } else .default;
 
@@ -1248,34 +1276,45 @@ fn drawRequestLine(win: vaxis.Window, row: u16, entry: *const requests.Summary, 
         printAt(win, 1, row, ">", .{ .fg = .{ .rgb = .{ 0x58, 0xa6, 0xff } }, .bg = bg, .bold = true });
     }
 
+    // Start time first, like a log. Narrow terminals keep the room for the path.
+    const x: u16 = if (win.width >= time_column_min_width) 10 else 0;
+    if (x > 0) {
+        var time_buf: [8]u8 = undefined;
+        const time_text = switch (time_mode) {
+            .clock => clockText(&time_buf, entry.timestamp),
+            .relative => agoText(&time_buf, entry.timestamp, rt.milliTimestamp()),
+        };
+        writeAscii(win, 2, row, time_text, .{ .fg = dim, .bg = bg });
+    }
+
     const method_color = methodColor(entry.getMethod());
     if (entry.resp_intercepted) {
-        printAt(win, 2, row, "↳", .{ .fg = dim, .bg = bg });
-        writeAscii(win, 4, row, entry.getMethod(), .{ .fg = method_color, .bg = bg });
+        printAt(win, x + 2, row, "↳", .{ .fg = dim, .bg = bg });
+        writeAscii(win, x + 4, row, entry.getMethod(), .{ .fg = method_color, .bg = bg });
     } else {
-        writeAscii(win, 2, row, entry.getMethod(), .{ .fg = method_color, .bg = bg, .bold = true });
+        writeAscii(win, x + 2, row, entry.getMethod(), .{ .fg = method_color, .bg = bg, .bold = true });
     }
 
     // Came through the share tunnel: the free cell right before the path.
-    if (entry.shared) writeAscii(win, 35, row, "^", .{ .fg = .{ .rgb = .{ 0xe3, 0xb3, 0x41 } }, .bg = bg, .bold = true });
+    if (entry.shared) writeAscii(win, x + 35, row, "^", .{ .fg = .{ .rgb = .{ 0xe3, 0xb3, 0x41 } }, .bg = bg, .bold = true });
 
     const orange: vaxis.Color = .{ .rgb = .{ 0xd2, 0x9e, 0x22 } };
     const red: vaxis.Color = .{ .rgb = .{ 0xf8, 0x51, 0x49 } };
 
     if (entry.state == .intercepted) {
         const hold_label = if (entry.resp_intercepted) "RESP" else "HOLD";
-        writeAscii(win, 11, row, hold_label, .{ .fg = orange, .bg = bg, .bold = true });
+        writeAscii(win, x + 11, row, hold_label, .{ .fg = orange, .bg = bg, .bold = true });
     } else if (entry.state == .dropped) {
-        writeAscii(win, 11, row, "DROP", .{ .fg = red, .bg = bg, .bold = true });
+        writeAscii(win, x + 11, row, "DROP", .{ .fg = red, .bg = bg, .bold = true });
     } else if (entry.too_large_to_intercept) {
-        writeAscii(win, 11, row, "BIG", .{ .fg = orange, .bg = bg, .bold = true });
+        writeAscii(win, x + 11, row, "BIG", .{ .fg = orange, .bg = bg, .bold = true });
     } else {
         var status_buf: [6]u8 = undefined;
         const status_text = std.fmt.bufPrint(&status_buf, "{d}", .{entry.status}) catch "?";
         const status_color = statusColor(entry.status);
-        writeAscii(win, 11, row, status_text, .{ .fg = status_color, .bg = bg });
+        writeAscii(win, x + 11, row, status_text, .{ .fg = status_color, .bg = bg });
         // Answered by zlodev itself (upstream down, timeout, too large): mark it.
-        if (entry.error_len > 0) writeAscii(win, 11 + @as(u16, @intCast(status_text.len)), row, "!", .{ .fg = red, .bg = bg, .bold = true });
+        if (entry.error_len > 0) writeAscii(win, x + 11 + @as(u16, @intCast(status_text.len)), row, "!", .{ .fg = red, .bg = bg, .bold = true });
     }
 
     var dur_buf: [16]u8 = undefined;
@@ -1291,7 +1330,7 @@ fn drawRequestLine(win: vaxis.Window, row: u16, entry: *const requests.Summary, 
         std.fmt.bufPrint(&dur_buf, "{d}s", .{entry.duration_ms / 1000}) catch "?"
     else
         std.fmt.bufPrint(&dur_buf, "{d}ms", .{entry.duration_ms}) catch "?";
-    writeAscii(win, 19, row, dur_text, .{ .fg = dim, .bg = bg });
+    writeAscii(win, x + 19, row, dur_text, .{ .fg = dim, .bg = bg });
 
     // Show response body size: the full size as relayed (the capture holds at most 32KB)
     var size_buf: [10]u8 = undefined;
@@ -1304,13 +1343,13 @@ fn drawRequestLine(win: vaxis.Window, row: u16, entry: *const requests.Summary, 
         std.fmt.bufPrint(&size_buf, "{d}KB", .{body_len / 1024}) catch ""
     else
         std.fmt.bufPrint(&size_buf, "{d}B", .{body_len}) catch "";
-    writeAscii(win, 28, row, size_text, .{ .fg = dim, .bg = bg });
+    writeAscii(win, x + 28, row, size_text, .{ .fg = dim, .bg = bg });
 
     const path = entry.getPath();
-    const max_path = win.width -| 38;
+    const max_path = win.width -| (x + 38);
     const display_path = if (path.len > max_path) path[0..max_path] else path;
     const path_color = routeColor(entry.route_index);
-    writeAscii(win, 36, row, display_path, .{ .fg = path_color, .bg = bg });
+    writeAscii(win, x + 36, row, display_path, .{ .fg = path_color, .bg = bg });
 }
 
 fn drawDetail(alloc: std.mem.Allocator, win: vaxis.Window, entry: ?*const requests.Entry, index: usize, total_count: usize, autoscroll: bool, detail_scroll: *usize, show_help: bool, show_body: bool) void {
@@ -1355,7 +1394,15 @@ fn drawDetail(alloc: std.mem.Allocator, win: vaxis.Window, entry: ?*const reques
     lines[line_count] = .{ .text = "", .style = .{} };
     line_count += 1;
 
-    // Status + Duration
+    // Time + Status + Duration
+    var clock_buf: [8]u8 = undefined;
+    const clock = clockText(&clock_buf, e.timestamp);
+    var time_buf: [16]u8 = undefined;
+    if (clock.len > 0) {
+        lines[line_count] = .{ .text = std.fmt.bufPrint(&time_buf, "Time: {s}", .{clock}) catch "", .style = .{ .fg = dim } };
+        line_count += 1;
+    }
+
     var status_buf: [32]u8 = undefined;
     const status_text = std.fmt.bufPrint(&status_buf, "Status: {d}", .{e.status}) catch "";
     lines[line_count] = .{ .text = status_text, .style = .{ .fg = statusColor(e.status) } };
@@ -1778,6 +1825,7 @@ fn drawHelpOverlay(win: vaxis.Window, ctx: HelpContext) void {
         .{ .key = "C", .desc = "clear all" },
         .{ .key = "a", .desc = "accept held" },
         .{ .key = "A", .desc = "accept all held" },
+        .{ .key = "t", .desc = "clock / relative time" },
         .{ .key = "l", .desc = "toggle logs pane" },
         .{ .key = "Tab", .desc = "switch focus (req/logs)" },
         .{ .key = "q", .desc = "quit" },
@@ -2054,7 +2102,7 @@ test "tui: drawRequestLine shows method and path" {
     sum.path_len = path.len;
     sum.status = 200;
 
-    drawRequestLine(ts.window(), 0, &sum, false);
+    drawRequestLine(ts.window(), 0, &sum, false, .clock);
 
     var buf: [1024]u8 = undefined;
     const text = ts.rowText(0, &buf);
@@ -2220,37 +2268,88 @@ test "tui: request line markers" {
     defer ts.deinit();
     var sum = testSummary("GET", "/a", 200);
     sum.starred = true;
-    drawRequestLine(ts.window(), 0, &sum, true);
+    drawRequestLine(ts.window(), 0, &sum, true, .clock);
     try std.testing.expectEqualStrings("*", ts.cellText(0, 0));
     try std.testing.expectEqualStrings(">", ts.cellText(1, 0));
 
     var err = testSummary("GET", "/a", 502);
     err.error_len = 5;
-    drawRequestLine(ts.window(), 1, &err, false);
+    drawRequestLine(ts.window(), 1, &err, false, .clock);
     var buf: [1024]u8 = undefined;
-    try std.testing.expectEqualStrings("502!", ts.rowText(1, &buf)[11..15]);
+    try std.testing.expectEqualStrings("502!", ts.rowText(1, &buf)[21..25]);
 }
 
-test "tui: shared marker at column 35" {
+test "tui: shared marker sits right before the path" {
     var ts = try TestScreen.init(120, 5);
     defer ts.deinit();
     var sum = testSummary("GET", "/a", 200);
     sum.shared = true;
-    drawRequestLine(ts.window(), 0, &sum, false);
-    try std.testing.expectEqualStrings("^", ts.cellText(35, 0));
+    drawRequestLine(ts.window(), 0, &sum, false, .clock);
+    try std.testing.expectEqualStrings("^", ts.cellText(45, 0));
 
     const plain = testSummary("GET", "/b", 200);
-    drawRequestLine(ts.window(), 2, &plain, false);
-    try std.testing.expect(!std.mem.eql(u8, "^", ts.cellText(35, 2)));
+    drawRequestLine(ts.window(), 2, &plain, false, .clock);
+    try std.testing.expect(!std.mem.eql(u8, "^", ts.cellText(45, 2)));
 
     var held = testSummary("OPTIONS", "/a", 0);
     held.shared = true;
     held.resp_intercepted = true;
     held.state = .intercepted;
-    drawRequestLine(ts.window(), 1, &held, false);
-    try std.testing.expectEqualStrings("^", ts.cellText(35, 1));
+    drawRequestLine(ts.window(), 1, &held, false, .clock);
+    try std.testing.expectEqualStrings("^", ts.cellText(45, 1));
     var buf: [1024]u8 = undefined;
     try std.testing.expect(std.mem.indexOf(u8, ts.rowText(1, &buf), "RESP") != null);
+}
+
+test "tui: time column shows the local start time, and only when there is room" {
+    var sum = testSummary("GET", "/a", 200);
+    sum.timestamp = 1_780_000_000_000;
+    const tm = compat.localTime(sum.timestamp).?;
+    var want_buf: [32]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "{d:0>2}:{d:0>2}:{d:0>2}  GET", .{ @as(u8, @intCast(tm.hour)), @as(u8, @intCast(tm.min)), @as(u8, @intCast(tm.sec)) });
+    try std.testing.expectEqual(@as(c_int, 126), tm.year);
+
+    var buf: [1024]u8 = undefined;
+    var wide = try TestScreen.init(time_column_min_width, 2);
+    defer wide.deinit();
+    drawRequestLine(wide.window(), 0, &sum, false, .clock);
+    try std.testing.expect(std.mem.indexOf(u8, wide.rowText(0, &buf), want) != null);
+    try std.testing.expectEqualStrings("/", wide.cellText(46, 0));
+
+    var narrow = try TestScreen.init(time_column_min_width - 1, 2);
+    defer narrow.deinit();
+    drawRequestLine(narrow.window(), 0, &sum, false, .clock);
+    try std.testing.expect(std.mem.indexOfScalar(u8, narrow.rowText(0, &buf), ':') == null);
+    try std.testing.expectEqualStrings("/", narrow.cellText(36, 0));
+}
+
+test "tui: t switches the time column between clock and relative time" {
+    const sums = try testSummaries();
+    defer std.testing.allocator.free(sums);
+    var st = testState(sums);
+    _ = handleKey(&st, pk('t'));
+    try std.testing.expectEqual(TimeMode.relative, st.time_mode);
+
+    var sum = testSummary("GET", "/a", 200);
+    sum.timestamp = rt.milliTimestamp() - 5 * 60_000 - 1000;
+    var ts = try TestScreen.init(120, 2);
+    defer ts.deinit();
+    drawRequestLine(ts.window(), 0, &sum, false, st.time_mode);
+    try std.testing.expect(ts.hasText("5m ago"));
+
+    _ = handleKey(&st, pk('t'));
+    try std.testing.expectEqual(TimeMode.clock, st.time_mode);
+
+    var buf: [8]u8 = undefined;
+    const now: i64 = 1_780_000_000_000;
+    for ([_]struct { i64, []const u8 }{
+        .{ -5, "0s ago" }, // clock moved back
+        .{ 59, "59s ago" },
+        .{ 60, "1m ago" },
+        .{ 3599, "59m ago" },
+        .{ 3600, "1h ago" },
+        .{ 86400, "1d ago" },
+    }) |case| try std.testing.expectEqualStrings(case[1], agoText(&buf, now - case[0] * 1000, now));
 }
 
 test "tui: hold, drop and big labels" {
@@ -2258,13 +2357,13 @@ test "tui: hold, drop and big labels" {
     defer ts.deinit();
     var held = testSummary("GET", "/a", 0);
     held.state = .intercepted;
-    drawRequestLine(ts.window(), 0, &held, false);
+    drawRequestLine(ts.window(), 0, &held, false, .clock);
     var dropped = testSummary("GET", "/a", 0);
     dropped.state = .dropped;
-    drawRequestLine(ts.window(), 1, &dropped, false);
+    drawRequestLine(ts.window(), 1, &dropped, false, .clock);
     var big = testSummary("GET", "/a", 200);
     big.too_large_to_intercept = true;
-    drawRequestLine(ts.window(), 2, &big, false);
+    drawRequestLine(ts.window(), 2, &big, false, .clock);
     var buf: [1024]u8 = undefined;
     try std.testing.expect(std.mem.indexOf(u8, ts.rowText(0, &buf), "HOLD") != null);
     try std.testing.expect(std.mem.indexOf(u8, ts.rowText(1, &buf), "DROP") != null);

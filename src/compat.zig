@@ -15,6 +15,37 @@ pub fn closeSocket(sock: socket_t) void {
     }
 }
 
+/// C `struct tm`. gmtoff and zone are the BSD/glibc/musl tail; Windows stops at isdst.
+pub const Tm = extern struct {
+    sec: c_int = 0,
+    min: c_int = 0,
+    hour: c_int = 0,
+    mday: c_int = 0,
+    mon: c_int = 0, // 0-11
+    year: c_int = 0, // since 1900
+    wday: c_int = 0,
+    yday: c_int = 0,
+    isdst: c_int = 0,
+    gmtoff: c_long = 0,
+    zone: ?[*:0]const u8 = null,
+};
+
+const time_c = struct {
+    extern "c" fn localtime_r(secs: *const i64, out: *Tm) ?*Tm;
+    extern "c" fn _localtime64_s(out: *Tm, secs: *const i64) c_int;
+};
+
+/// A millisecond Unix timestamp in the user's time zone. Null if libc can't convert it.
+pub fn localTime(ms: i64) ?Tm {
+    const secs = @divFloor(ms, 1000);
+    var tm: Tm = .{};
+    const ok = if (builtin.os.tag == .windows)
+        time_c._localtime64_s(&tm, &secs) == 0
+    else
+        time_c.localtime_r(&secs, &tm) != null;
+    return if (ok) tm else null;
+}
+
 /// Convert a socket handle to the int type that SSL_set_fd expects.
 /// On POSIX, socket_t is already int. On Windows, SOCKET is a UINT_PTR (64-bit)
 /// but SSL_set_fd takes c_int. We truncate to c_int because BoringSSL internally
