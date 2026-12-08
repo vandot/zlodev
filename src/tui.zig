@@ -783,6 +783,17 @@ fn handleKey(st: *TuiState, key: vaxis.Key) KeyResult {
     return .none;
 }
 
+/// Keep the cursor inside the `rows` visible list rows, without leaving blank rows
+/// below the list while older requests are scrolled off the top.
+fn scrollToCursor(st: *TuiState, rows: usize) void {
+    if (st.cursor < st.scroll_offset) {
+        st.scroll_offset = st.cursor;
+    } else if (st.cursor >= st.scroll_offset + rows) {
+        st.scroll_offset = st.cursor - rows + 1;
+    }
+    st.scroll_offset = @min(st.scroll_offset, st.filtered_count -| rows);
+}
+
 /// Per-frame refresh: copies summaries from the ring, applies the search
 /// filter into filter_map, clamps the cursor to the filtered list.
 fn refreshFrame(st: *TuiState) void {
@@ -935,11 +946,7 @@ pub fn run(alloc: std.mem.Allocator, domain: []const u8, target_port: u16, route
                         .height = req_h,
                     });
                     // Adjust scroll to keep cursor visible within req_h
-                    if (st.cursor < st.scroll_offset) {
-                        st.scroll_offset = st.cursor;
-                    } else if (st.cursor >= st.scroll_offset + req_h) {
-                        st.scroll_offset = st.cursor - req_h + 1;
-                    }
+                    scrollToCursor(&st, req_h);
                     // Pass req_win with start_row=0 (drawing relative to the child window), draw_footer=false
                     drawRequests(req_win, st.summaries[0..st.summary_count], &st.filter_map, st.filtered_count, 0, st.scroll_offset, st.cursor, st.req_autoscroll, st.show_help, st.search_mode, search_term, st.intercept_mode, st.intercept_buf[0..st.intercept_len], false, has_command, st.time_mode);
 
@@ -963,11 +970,7 @@ pub fn run(alloc: std.mem.Allocator, domain: []const u8, target_port: u16, route
                 } else {
                     // Original single-pane layout (unchanged)
                     const available_rows = if (win.height > header_rows + 2) win.height - header_rows - 2 else 1;
-                    if (st.cursor < st.scroll_offset) {
-                        st.scroll_offset = st.cursor;
-                    } else if (st.cursor >= st.scroll_offset + available_rows) {
-                        st.scroll_offset = st.cursor - available_rows + 1;
-                    }
+                    scrollToCursor(&st, available_rows);
                     drawRequests(win, st.summaries[0..st.summary_count], &st.filter_map, st.filtered_count, header_rows, st.scroll_offset, st.cursor, st.req_autoscroll, st.show_help, st.search_mode, search_term, st.intercept_mode, st.intercept_buf[0..st.intercept_len], true, has_command, st.time_mode);
                 }
             },
@@ -1210,7 +1213,9 @@ fn drawRequests(
         return;
     }
 
-    const available_rows = if (win.height > start_row + 2) win.height - start_row - 2 else 1;
+    // In the split layout the footer is outside this window, so every row is ours.
+    const footer_rows: u16 = if (draw_footer) 2 else 0;
+    const available_rows = @max(1, win.height -| (start_row + footer_rows));
     const visible = @min(available_rows, filtered_count -| scroll_offset);
 
     for (0..visible) |i| {
@@ -1218,7 +1223,7 @@ fn drawRequests(
         if (idx >= filtered_count) break;
         const entry = &rows[filter_map[idx]];
         const row = start_row + @as(u16, @intCast(i));
-        if (row >= win.height -| 1) break;
+        if (row >= win.height -| @min(footer_rows, 1)) break;
 
         const selected = (idx == cursor);
         if (selected) {
@@ -2328,6 +2333,33 @@ test "tui: time column shows the local start time, and only when there is room" 
     drawRequestLine(narrow.window(), 0, &sum, false, .clock);
     try std.testing.expect(std.mem.indexOfScalar(u8, narrow.rowText(0, &buf), ':') == null);
     try std.testing.expectEqualStrings("/", narrow.cellText(36, 0));
+}
+
+test "tui: the split requests pane draws every row it scrolls through" {
+    const sums = try testSummaries();
+    defer std.testing.allocator.free(sums);
+    var st = testState(sums);
+    requests.clearAll();
+    defer requests.clearAll();
+    const paths = [_][]const u8{ "/r0", "/r1", "/r2", "/r3", "/r4", "/r5", "/r6" };
+    for (paths) |path| pushPath(path);
+    refreshFrame(&st);
+
+    const pane_rows = 5;
+    for (0..paths.len) |cursor| {
+        var ts = try TestScreen.init(120, pane_rows);
+        defer ts.deinit();
+        st.cursor = cursor;
+        scrollToCursor(&st, pane_rows);
+        drawRequests(ts.window(), st.summaries[0..st.summary_count], &st.filter_map, st.filtered_count, 0, st.scroll_offset, st.cursor, false, false, false, "", false, "", false, true, .clock);
+        for (0..pane_rows) |i| try std.testing.expect(ts.hasText(paths[st.scroll_offset + i]));
+        try std.testing.expect(ts.hasText(paths[cursor]));
+    }
+
+    // Closing the logs gives the list more room: no blank rows while older ones are hidden.
+    try std.testing.expectEqual(@as(usize, 2), st.scroll_offset);
+    scrollToCursor(&st, 20);
+    try std.testing.expectEqual(@as(usize, 0), st.scroll_offset);
 }
 
 test "tui: column titles line up with the rows" {
