@@ -1153,11 +1153,13 @@ fn drawHeader(win: vaxis.Window, domain: []const u8, proxy_text: []const u8, ca_
     }
     row += 1;
 
-    printAt(win, 2, row, "METHOD", .{ .fg = dim });
-    printAt(win, 11, row, "STATUS", .{ .fg = dim });
-    printAt(win, 19, row, "TIME", .{ .fg = dim });
-    printAt(win, 28, row, "SIZE", .{ .fg = dim });
-    printAt(win, 36, row, "PATH", .{ .fg = dim });
+    const x = timeColumnWidth(win);
+    if (x > 0) printAt(win, 2, row, "TIME", .{ .fg = dim });
+    printAt(win, x + 2, row, "METHOD", .{ .fg = dim });
+    printAt(win, x + 11, row, "STATUS", .{ .fg = dim });
+    printAt(win, x + 19, row, "DURATION", .{ .fg = dim });
+    printAt(win, x + 28, row, "SIZE", .{ .fg = dim });
+    printAt(win, x + 36, row, "PATH", .{ .fg = dim });
     row += 1;
 
     // Separator — focus color when requests pane is active
@@ -1258,6 +1260,11 @@ fn agoText(buf: *[8]u8, timestamp_ms: i64, now_ms: i64) []const u8 {
 /// Below this width the list drops its time column.
 const time_column_min_width = 90;
 
+/// How far the time column moves the others right, in the header and the rows.
+fn timeColumnWidth(win: vaxis.Window) u16 {
+    return if (win.width >= time_column_min_width) 10 else 0;
+}
+
 /// Local wall-clock time as HH:MM:SS, or empty when unknown.
 fn clockText(buf: *[8]u8, timestamp_ms: i64) []const u8 {
     if (timestamp_ms <= 0) return "";
@@ -1277,7 +1284,7 @@ fn drawRequestLine(win: vaxis.Window, row: u16, entry: *const requests.Summary, 
     }
 
     // Start time first, like a log. Narrow terminals keep the room for the path.
-    const x: u16 = if (win.width >= time_column_min_width) 10 else 0;
+    const x = timeColumnWidth(win);
     if (x > 0) {
         var time_buf: [8]u8 = undefined;
         const time_text = switch (time_mode) {
@@ -2321,6 +2328,29 @@ test "tui: time column shows the local start time, and only when there is room" 
     drawRequestLine(narrow.window(), 0, &sum, false, .clock);
     try std.testing.expect(std.mem.indexOfScalar(u8, narrow.rowText(0, &buf), ':') == null);
     try std.testing.expectEqualStrings("/", narrow.cellText(36, 0));
+}
+
+test "tui: column titles line up with the rows" {
+    for ([_]u16{ time_column_min_width - 1, time_column_min_width }) |width| {
+        var ts = try TestScreen.init(width, 30);
+        defer ts.deinit();
+        const first_row = testHeader(ts.window(), null, null, &.{});
+        var sum = testSummary("GET", "/a", 200);
+        sum.timestamp = 1_780_000_000_000;
+        sum.duration_ms = 7;
+        sum.resp_body_total = 5;
+        drawRequestLine(ts.window(), first_row, &sum, false, .clock);
+
+        var title_buf: [1024]u8 = undefined;
+        var row_buf: [1024]u8 = undefined;
+        const titles = ts.rowText(first_row - 2, &title_buf);
+        const cells = ts.rowText(first_row, &row_buf);
+        for ([_][2][]const u8{ .{ "METHOD", "GET" }, .{ "STATUS", "200" }, .{ "DURATION", "7ms" }, .{ "SIZE", "5B" }, .{ "PATH", "/a" } }) |pair| {
+            try std.testing.expectEqual(std.mem.indexOf(u8, titles, pair[0]).?, std.mem.indexOf(u8, cells, pair[1]).?);
+        }
+        const shows_time = width >= time_column_min_width;
+        try std.testing.expectEqual(shows_time, std.mem.indexOf(u8, titles, "TIME") != null);
+    }
 }
 
 test "tui: t switches the time column between clock and relative time" {
