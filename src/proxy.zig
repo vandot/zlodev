@@ -3864,6 +3864,8 @@ test "a dev server listening on ::1 only is reached" {
 }
 
 test "early 413 during an upload reaches the client" {
+    // A reset makes Windows discard received data that was not read yet.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var up = EarlyUpstream{ .response = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 7\r\n\r\ntoo big" };
     try up.start(18951);
     defer up.stop();
@@ -3897,6 +3899,8 @@ test "Expect 100-continue is answered" {
 }
 
 test "relay drains upstream data that arrives with a hangup" {
+    // A reset makes Windows discard received data that was not read yet.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tls = try TlsPair.init(18954);
     defer tls.deinit();
     const up = try TcpPair.init(18955);
