@@ -63,6 +63,7 @@ jobs:
 
       # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
       # Baseline CPU: runners differ, and the libraries move between them.
+      # The option below is quoted because PowerShell splits an unquoted one at the dot.
       - name: Restore BoringSSL
         id: boringssl
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -82,7 +83,7 @@ jobs:
           key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build
-        run: zig build -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test dns
         run: zig test src/dns.zig --test-filter dns.test.
@@ -93,10 +94,10 @@ jobs:
           zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
-        run: zig build test-c -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build test-c '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test TUI
-        run: zig build test-tui -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build test-tui '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |
@@ -181,6 +182,7 @@ jobs:
 
       # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
       # Baseline CPU: runners differ, and the libraries move between them.
+      # The option below is quoted because PowerShell splits an unquoted one at the dot.
       - name: Restore BoringSSL
         id: boringssl
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -200,7 +202,7 @@ jobs:
           key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build
-        run: zig build -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test dns
         run: zig test src/dns.zig --test-filter dns.test.
@@ -211,10 +213,10 @@ jobs:
           zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
-        run: zig build test-c -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build test-c '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test TUI
-        run: zig build test-tui -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build test-tui '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |
@@ -277,6 +279,7 @@ jobs:
 
       # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
       # Baseline CPU: runners differ, and the libraries move between them.
+      # The option below is quoted because PowerShell splits an unquoted one at the dot.
       - name: Restore BoringSSL
         id: boringssl
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -296,7 +299,7 @@ jobs:
           key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build
-        run: zig build -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test dns
         run: zig test src/dns.zig --test-filter dns.test.
@@ -307,10 +310,10 @@ jobs:
           zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
-        run: zig build test-c -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build test-c '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test TUI
-        run: zig build test-tui -Dboringssl-lib-dir=.boringssl/lib
+        run: zig build test-tui '-Dboringssl-lib-dir=.boringssl/lib'
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |
