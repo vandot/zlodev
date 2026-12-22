@@ -443,6 +443,9 @@ pub fn installCA(allocator: std.mem.Allocator, domain: []const u8) !void {
     const cert_dir = try getCertPath(&path_buf, domain);
 
     makePrivateDir(cert_dir) catch return error.CertCreateFailed;
+    // A failed install (sudo declined) must not leave files that make the next
+    // `install` say "already installed".
+    errdefer std.Io.Dir.cwd().deleteTree(rt.io(), cert_dir) catch {};
 
     const now = rt.timestamp();
     const ca = try buildCA(allocator, domain, now, now + ca_days * day_s);

@@ -318,7 +318,8 @@ pub fn responseHasBody(method: []const u8, status: u16) bool {
     return !((status >= 100 and status < 200) or status == 204 or status == 304);
 }
 
-fn parseStatus(status_line: []const u8) u16 {
+/// Status code of a status line, or 0 if it is malformed.
+pub fn parseStatus(status_line: []const u8) u16 {
     var parts = std.mem.splitScalar(u8, status_line, ' ');
     _ = parts.next(); // skip HTTP version
     const status_str = parts.next() orelse return 0;

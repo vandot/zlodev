@@ -306,6 +306,9 @@ var group: child.ChildGroup = .{};
 var stdout_thread: ?std.Thread = null;
 var stderr_thread: ?std.Thread = null;
 var process_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+/// Set after a stop's grace period: readers give up on pipes that a detached
+/// grandchild (own session, so not in our process group) still holds open.
+var abandon_readers: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 var readerDoneCount: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
 pub fn start(allocator: std.mem.Allocator, command: []const u8) !void {
@@ -357,6 +360,7 @@ fn spawnChild() !void {
     try group.spawn(argv, .pipe, .pipe);
     const proc = group.child.?;
     process_running.store(true, .release);
+    abandon_readers.store(false, .release);
     readerDoneCount.store(0, .release);
 
     log.info("component=subprocess op=start command={s}", .{cmd});
@@ -384,6 +388,18 @@ fn readerAppendLine(ctx: *const ReaderContext, line: []const u8) void {
     appendLine(line, ctx.source, false);
 }
 
+/// Wait until `pipe` has data or closed; false once the readers were abandoned.
+/// Windows needs no wait: terminating the job closes every handle to the pipe.
+fn waitReadable(pipe: std.Io.File) bool {
+    if (builtin.os.tag == .windows) return true;
+    while (!abandon_readers.load(.acquire)) {
+        var fds = [1]std.posix.pollfd{.{ .fd = pipe.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        const n = std.posix.poll(&fds, 100) catch return true;
+        if (n > 0) return true;
+    }
+    return false;
+}
+
 fn readerThread(pipe: std.Io.File, source: LogSource) void {
     var ansi = AnsiStripper{};
     var splitter = LineSplitter{};
@@ -392,6 +408,7 @@ fn readerThread(pipe: std.Io.File, source: LogSource) void {
     const ctx = ReaderContext{ .source = source };
 
     while (shutdown.isRunning() and process_running.load(.acquire)) {
+        if (!waitReadable(pipe)) break;
         const n = pipe.readStreaming(rt.io(), &.{&read_buf}) catch break;
         if (n == 0) break;
 
@@ -438,6 +455,7 @@ fn stopChild() void {
         group.terminate(3000, &process_running);
 
         // Join reader threads
+        abandon_readers.store(true, .release);
         if (stdout_thread) |t| t.join();
         if (stderr_thread) |t| t.join();
 
@@ -610,4 +628,14 @@ test "stopChild kills group members that outlive the shell" {
         if (rt.milliTimestamp() > gone_by) return error.GroupStillAlive;
         rt.sleepMs(20);
     }
+}
+
+test "stop doesn't wait for a detached process that holds the output pipe" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // setsid(1)
+    try start(std.testing.allocator, "setsid sleep 15 & sleep 30");
+    rt.sleepMs(300);
+    const t0 = rt.milliTimestamp();
+    stop();
+    // 3s grace, then the readers are abandoned.
+    try std.testing.expect(rt.milliTimestamp() - t0 < 6000);
 }

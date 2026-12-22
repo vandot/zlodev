@@ -61,25 +61,21 @@ fn exportHarTo(dir: std.Io.Dir, name: []const u8, src: anytype, version: []const
 }
 
 fn writeHar(file: std.Io.File, src: anytype, version: []const u8, domain: []const u8, redact: bool) !void {
-    const wr = struct {
-        fn writeAll(f: std.Io.File, data: []const u8) !void {
-            try f.writeStreamingAll(rt.io(), data);
-        }
-        fn writeByte(f: std.Io.File, byte: u8) !void {
-            try f.writeStreamingAll(rt.io(), &.{byte});
-        }
-    };
+    // Buffered: bodies are escaped byte by byte.
+    var out_buf: [16384]u8 = undefined;
+    var file_writer = file.writerStreaming(rt.io(), &out_buf);
+    const w = &file_writer.interface;
 
-    try wr.writeAll(file, "{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"zlodev\",\"version\":\"");
-    try writeJsonEscapedFile(file, version);
-    try wr.writeAll(file, "\"},\"entries\":[");
+    try w.writeAll("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"zlodev\",\"version\":\"");
+    try writeJsonEscaped(w, version);
+    try w.writeAll("\"},\"entries\":[");
 
     const entry = try std.heap.page_allocator.create(requests.Entry);
     defer std.heap.page_allocator.destroy(entry);
 
     var fi: usize = 0;
     while (try src.next(entry)) : (fi += 1) {
-        if (fi > 0) try wr.writeByte(file, ',');
+        if (fi > 0) try w.writeByte(',');
 
         // startedDateTime
         const ts_s: u64 = if (entry.timestamp > 0) @intCast(@divTrunc(entry.timestamp, 1000)) else 0;
@@ -97,100 +93,111 @@ fn writeHar(file: std.Io.File, src: anytype, version: []const u8, domain: []cons
             ts_ms,
         }) catch "1970-01-01T00:00:00.000Z";
 
-        try wr.writeAll(file, "{\"startedDateTime\":\"");
-        try wr.writeAll(file, dt);
-        try wr.writeAll(file, "\",\"time\":");
+        try w.writeAll("{\"startedDateTime\":\"");
+        try w.writeAll(dt);
+        try w.writeAll("\",\"time\":");
         var time_buf: [20]u8 = undefined;
-        try wr.writeAll(file, std.fmt.bufPrint(&time_buf, "{d}", .{entry.duration_ms}) catch "0");
+        try w.writeAll(std.fmt.bufPrint(&time_buf, "{d}", .{entry.duration_ms}) catch "0");
 
         // Request
-        try wr.writeAll(file, ",\"request\":{\"method\":\"");
-        try wr.writeAll(file, entry.getMethod());
-        try wr.writeAll(file, "\",\"url\":\"https://");
-        try writeJsonEscapedFile(file, domain);
-        try writeJsonEscapedFile(file, entry.getPath());
-        try wr.writeAll(file, "\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"queryString\":[],\"headersSize\":-1,\"bodySize\":");
+        try w.writeAll(",\"request\":{\"method\":\"");
+        try writeJsonEscaped(w, entry.getMethod());
+        try w.writeAll("\",\"url\":\"https://");
+        try writeJsonEscaped(w, domain);
+        try writeJsonEscaped(w, entry.getPath());
+        try w.writeAll("\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"queryString\":[],\"headersSize\":-1,\"bodySize\":");
         var bs_buf: [20]u8 = undefined;
-        try wr.writeAll(file, std.fmt.bufPrint(&bs_buf, "{d}", .{@max(entry.req_body_total, entry.req_body_len)}) catch "0");
+        try w.writeAll(std.fmt.bufPrint(&bs_buf, "{d}", .{@max(entry.req_body_total, entry.req_body_len)}) catch "0");
 
         // Request headers
-        try wr.writeAll(file, ",\"headers\":[");
-        try writeHeadersJsonFile(file, entry.getReqHeaders(), redact);
-        try wr.writeByte(file, ']');
+        try w.writeAll(",\"headers\":[");
+        try writeHeadersJson(w, entry.getReqHeaders(), redact);
+        try w.writeByte(']');
 
         // Request body (postData)
         const req_body = entry.getReqBody();
         if (req_body.len > 0) {
-            try wr.writeAll(file, ",\"postData\":{\"mimeType\":\"\",\"text\":\"");
-            try writeJsonEscapedFile(file, req_body);
-            try wr.writeAll(file, "\"}");
+            try w.writeAll(",\"postData\":{\"mimeType\":\"\",\"text\":\"");
+            if (std.unicode.utf8ValidateSlice(req_body)) {
+                try writeJsonEscaped(w, req_body);
+                try w.writeAll("\"}");
+            } else {
+                // HAR 1.2 has no encoding for postData; custom fields start with `_`.
+                try std.base64.standard.Encoder.encodeWriter(w, req_body);
+                try w.writeAll("\",\"_encoding\":\"base64\"}");
+            }
         }
-        try wr.writeByte(file, '}');
+        try w.writeByte('}');
 
         // Response
-        try wr.writeAll(file, ",\"response\":{\"status\":");
+        try w.writeAll(",\"response\":{\"status\":");
         var st_buf: [6]u8 = undefined;
-        try wr.writeAll(file, std.fmt.bufPrint(&st_buf, "{d}", .{entry.status}) catch "0");
-        try wr.writeAll(file, ",\"statusText\":\"\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":");
+        try w.writeAll(std.fmt.bufPrint(&st_buf, "{d}", .{entry.status}) catch "0");
+        try w.writeAll(",\"statusText\":\"\",\"httpVersion\":\"HTTP/1.1\",\"cookies\":[],\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":");
         var rbs_buf: [20]u8 = undefined;
-        try wr.writeAll(file, std.fmt.bufPrint(&rbs_buf, "{d}", .{@max(entry.resp_body_total, entry.resp_body_len)}) catch "0");
+        try w.writeAll(std.fmt.bufPrint(&rbs_buf, "{d}", .{@max(entry.resp_body_total, entry.resp_body_len)}) catch "0");
 
         // Response headers
-        try wr.writeAll(file, ",\"headers\":[");
-        try writeHeadersJsonFile(file, entry.getRespHeaders(), redact);
-        try wr.writeByte(file, ']');
+        try w.writeAll(",\"headers\":[");
+        try writeHeadersJson(w, entry.getRespHeaders(), redact);
+        try w.writeByte(']');
 
         // Response content
         const resp_body = entry.getRespBody();
-        try wr.writeAll(file, ",\"content\":{\"size\":");
-        try wr.writeAll(file, std.fmt.bufPrint(&rbs_buf, "{d}", .{resp_body.len}) catch "0");
-        try wr.writeAll(file, ",\"mimeType\":\"\",\"text\":\"");
+        try w.writeAll(",\"content\":{\"size\":");
+        try w.writeAll(std.fmt.bufPrint(&rbs_buf, "{d}", .{resp_body.len}) catch "0");
+        try w.writeAll(",\"mimeType\":\"\",\"text\":\"");
         if (std.unicode.utf8ValidateSlice(resp_body)) {
-            try writeJsonEscapedFile(file, resp_body);
-            try wr.writeByte(file, '"');
+            try writeJsonEscaped(w, resp_body);
+            try w.writeByte('"');
         } else {
-            var buf: [4096]u8 = undefined;
-            var writer = file.writerStreaming(rt.io(), &buf);
-            try std.base64.standard.Encoder.encodeWriter(&writer.interface, resp_body);
-            try writer.interface.flush();
-            try wr.writeAll(file, "\",\"encoding\":\"base64\"");
+            try std.base64.standard.Encoder.encodeWriter(w, resp_body);
+            try w.writeAll("\",\"encoding\":\"base64\"");
         }
-        try wr.writeAll(file, "}}");
+        try w.writeAll("}}");
 
         const cut = entry.requestTruncated() or entry.resp_body_truncated or entry.resp_headers_truncated;
         if (entry.error_len > 0 or cut) {
-            try wr.writeAll(file, ",\"comment\":\"zlodev: ");
-            if (entry.error_len > 0) try writeJsonEscapedFile(file, entry.getError());
-            if (entry.error_len > 0 and cut) try wr.writeAll(file, "; ");
-            if (cut) try wr.writeAll(file, "captured copy truncated");
-            try wr.writeByte(file, '"');
+            try w.writeAll(",\"comment\":\"zlodev: ");
+            if (entry.error_len > 0) try writeJsonEscaped(w, entry.getError());
+            if (entry.error_len > 0 and cut) try w.writeAll("; ");
+            if (cut) try w.writeAll("captured copy truncated");
+            try w.writeByte('"');
         }
 
         // Timings + cache
-        try wr.writeAll(file, ",\"cache\":{},\"timings\":{\"send\":-1,\"wait\":-1,\"receive\":-1}}");
+        try w.writeAll(",\"cache\":{},\"timings\":{\"send\":-1,\"wait\":-1,\"receive\":-1}}");
     }
 
-    try wr.writeAll(file, "]}}");
+    try w.writeAll("]}}");
+    try w.flush();
 }
 
-fn writeJsonEscapedFile(f: std.Io.File, data: []const u8) !void {
-    for (data) |ch| {
+/// Escape `data` for a JSON string. Bytes that aren't valid UTF-8 (raw Latin-1 in a
+/// header or path) are written as the code point of the same value.
+fn writeJsonEscaped(w: *std.Io.Writer, data: []const u8) !void {
+    var i: usize = 0;
+    while (i < data.len) {
+        const ch = data[i];
         switch (ch) {
-            '"' => try f.writeStreamingAll(rt.io(), "\\\""),
-            '\\' => try f.writeStreamingAll(rt.io(), "\\\\"),
-            '\n' => try f.writeStreamingAll(rt.io(), "\\n"),
-            '\r' => try f.writeStreamingAll(rt.io(), "\\r"),
-            '\t' => try f.writeStreamingAll(rt.io(), "\\t"),
-            else => {
-                if (ch < 0x20) {
-                    var esc_buf: [6]u8 = undefined;
-                    const esc = std.fmt.bufPrint(&esc_buf, "\\u{x:0>4}", .{ch}) catch continue;
-                    try f.writeStreamingAll(rt.io(), esc);
-                } else {
-                    try f.writeStreamingAll(rt.io(), &.{ch});
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0x20...0x21, 0x23...0x5b, 0x5d...0x7f => try w.writeByte(ch),
+            0x80...0xff => {
+                const len = std.unicode.utf8ByteSequenceLength(ch) catch 0;
+                if (len > 0 and i + len <= data.len and std.unicode.utf8ValidateSlice(data[i..][0..len])) {
+                    try w.writeAll(data[i..][0..len]);
+                    i += len;
+                    continue;
                 }
+                try w.print("\\u{x:0>4}", .{ch});
             },
+            else => try w.print("\\u{x:0>4}", .{ch}),
         }
+        i += 1;
     }
 }
 
@@ -204,29 +211,29 @@ fn isSecretHeader(name: []const u8) bool {
 }
 
 /// `redact` writes `[redacted]` as the value of cookie and auth headers.
-fn writeHeadersJsonFile(f: std.Io.File, raw_headers: []const u8, redact: bool) !void {
+fn writeHeadersJson(w: *std.Io.Writer, raw_headers: []const u8, redact: bool) !void {
     var iter = std.mem.splitSequence(u8, raw_headers, "\r\n");
     var first = true;
     while (iter.next()) |header| {
         if (header.len == 0) continue;
-        if (!first) try f.writeStreamingAll(rt.io(), ",");
+        if (!first) try w.writeAll(",");
         first = false;
         // The space after the colon is optional (RFC 9112 5.1), so split on ':' alone.
         if (std.mem.indexOfScalar(u8, header, ':')) |sep| {
             const name = header[0..sep];
-            try f.writeStreamingAll(rt.io(), "{\"name\":\"");
-            try writeJsonEscapedFile(f, name);
-            try f.writeStreamingAll(rt.io(), "\",\"value\":\"");
+            try w.writeAll("{\"name\":\"");
+            try writeJsonEscaped(w, name);
+            try w.writeAll("\",\"value\":\"");
             if (redact and isSecretHeader(name)) {
-                try f.writeStreamingAll(rt.io(), "[redacted]");
+                try w.writeAll("[redacted]");
             } else {
-                try writeJsonEscapedFile(f, std.mem.trim(u8, header[sep + 1 ..], " \t"));
+                try writeJsonEscaped(w, std.mem.trim(u8, header[sep + 1 ..], " \t"));
             }
-            try f.writeStreamingAll(rt.io(), "\"}");
+            try w.writeAll("\"}");
         } else {
-            try f.writeStreamingAll(rt.io(), "{\"name\":\"");
-            try writeJsonEscapedFile(f, header);
-            try f.writeStreamingAll(rt.io(), "\",\"value\":\"\"}");
+            try w.writeAll("{\"name\":\"");
+            try writeJsonEscaped(w, header);
+            try w.writeAll("\",\"value\":\"\"}");
         }
     }
 }
@@ -235,28 +242,18 @@ fn writeHeadersJsonFile(f: std.Io.File, raw_headers: []const u8, redact: bool) !
 
 const testing = std.testing;
 
-/// Helper: write JSON-escaped text to a buffer via a temp file, return the result.
+/// Helper: JSON-escaped text in `buf`.
 fn escapeToString(input: []const u8, buf: []u8) ![]const u8 {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    {
-        const f = try tmp.dir.createFile(rt.io(), "esc_test", .{});
-        defer f.close(rt.io());
-        try writeJsonEscapedFile(f, input);
-    }
-    return tmp.dir.readFile(rt.io(), "esc_test", buf);
+    var w = std.Io.Writer.fixed(buf);
+    try writeJsonEscaped(&w, input);
+    return w.buffered();
 }
 
-/// Helper: write headers JSON to a buffer via a temp file, return the result.
-fn headersToString(input: []const u8, buf: []u8) ![]const u8 {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    {
-        const f = try tmp.dir.createFile(rt.io(), "hdr_test", .{});
-        defer f.close(rt.io());
-        try writeHeadersJsonFile(f, input, false);
-    }
-    return tmp.dir.readFile(rt.io(), "hdr_test", buf);
+/// Helper: headers JSON in `buf`.
+fn headersToString(input: []const u8, redact: bool, buf: []u8) ![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    try writeHeadersJson(&w, input, redact);
+    return w.buffered();
 }
 
 const SliceSource = struct {
@@ -270,67 +267,67 @@ const SliceSource = struct {
     }
 };
 
-test "writeJsonEscapedFile plain text" {
+test "writeJsonEscaped plain text" {
     var buf: [256]u8 = undefined;
     const result = try escapeToString("hello world", &buf);
     try testing.expectEqualStrings("hello world", result);
 }
 
-test "writeJsonEscapedFile escapes quotes and backslashes" {
+test "writeJsonEscaped escapes quotes and backslashes" {
     var buf: [256]u8 = undefined;
     const result = try escapeToString("say \"hello\" and \\path", &buf);
     try testing.expectEqualStrings("say \\\"hello\\\" and \\\\path", result);
 }
 
-test "writeJsonEscapedFile escapes control characters" {
+test "writeJsonEscaped escapes control characters" {
     var buf: [256]u8 = undefined;
     const result = try escapeToString("line1\nline2\r\tend", &buf);
     try testing.expectEqualStrings("line1\\nline2\\r\\tend", result);
 }
 
-test "writeJsonEscapedFile escapes low control chars" {
+test "writeJsonEscaped escapes low control chars" {
     var buf: [256]u8 = undefined;
     const result = try escapeToString(&.{0x01}, &buf);
     // Should produce \u0001
     try testing.expectEqualStrings("\\u0001", result);
 }
 
-test "writeJsonEscapedFile empty input" {
+test "writeJsonEscaped empty input" {
     var buf: [256]u8 = undefined;
     const result = try escapeToString("", &buf);
     try testing.expectEqualStrings("", result);
 }
 
-test "writeHeadersJsonFile single header" {
+test "writeHeadersJson single header" {
     var buf: [512]u8 = undefined;
-    const result = try headersToString("Content-Type: text/html", &buf);
+    const result = try headersToString("Content-Type: text/html", false, &buf);
     try testing.expectEqualStrings("{\"name\":\"Content-Type\",\"value\":\"text/html\"}", result);
 }
 
-test "writeHeadersJsonFile multiple headers" {
+test "writeHeadersJson multiple headers" {
     var buf: [1024]u8 = undefined;
-    const result = try headersToString("Host: dev.lo\r\nAccept: */*", &buf);
+    const result = try headersToString("Host: dev.lo\r\nAccept: */*", false, &buf);
     try testing.expectEqualStrings(
         "{\"name\":\"Host\",\"value\":\"dev.lo\"},{\"name\":\"Accept\",\"value\":\"*/*\"}",
         result,
     );
 }
 
-test "writeHeadersJsonFile header without value separator" {
+test "writeHeadersJson header without value separator" {
     var buf: [512]u8 = undefined;
-    const result = try headersToString("MalformedHeader", &buf);
+    const result = try headersToString("MalformedHeader", false, &buf);
     try testing.expectEqualStrings("{\"name\":\"MalformedHeader\",\"value\":\"\"}", result);
 }
 
-test "writeHeadersJsonFile empty input" {
+test "writeHeadersJson empty input" {
     var buf: [256]u8 = undefined;
-    const result = try headersToString("", &buf);
+    const result = try headersToString("", false, &buf);
     try testing.expectEqualStrings("", result);
 }
 
-test "writeHeadersJsonFile skips empty lines" {
+test "writeHeadersJson skips empty lines" {
     var buf: [1024]u8 = undefined;
-    const result = try headersToString("Host: dev.lo\r\n\r\nAccept: */*", &buf);
+    const result = try headersToString("Host: dev.lo\r\n\r\nAccept: */*", false, &buf);
     try testing.expectEqualStrings(
         "{\"name\":\"Host\",\"value\":\"dev.lo\"},{\"name\":\"Accept\",\"value\":\"*/*\"}",
         result,
@@ -479,14 +476,9 @@ test "exportHar notes why zlodev answered a failed request" {
     try testing.expect(std.mem.indexOf(u8, content, "\"comment\":\"zlodev: connection refused 127.0.0.1:3000\"") != null);
 }
 
-test "writeHeadersJsonFile redacts secrets case-insensitively" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const f = try tmp.dir.createFile(rt.io(), "h.json", .{});
-    try writeHeadersJsonFile(f, "cookie: a=1\r\nAUTHORIZATION: Bearer x\r\nSet-Cookie: s=2\r\nProxy-Authorization: Basic y\r\nAccept: */*", true);
-    f.close(rt.io());
-    const out = try tmp.dir.readFileAlloc(rt.io(), "h.json", testing.allocator, .unlimited);
-    defer testing.allocator.free(out);
+test "writeHeadersJson redacts secrets case-insensitively" {
+    var buf: [1024]u8 = undefined;
+    const out = try headersToString("cookie: a=1\r\nAUTHORIZATION: Bearer x\r\nSet-Cookie: s=2\r\nProxy-Authorization: Basic y\r\nAccept: */*", true, &buf);
     try testing.expectEqual(@as(usize, 4), std.mem.count(u8, out, "\"value\":\"[redacted]\""));
     try testing.expect(std.mem.indexOf(u8, out, "Bearer") == null);
     try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"cookie\"") != null);
@@ -573,16 +565,44 @@ test "ring wrap during HAR export preserves the previous file and discards the p
     try testing.expect((try iter.next(rt.io())) == null);
 }
 
-test "writeHeadersJsonFile redacts secrets written without a space after the colon" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const f = try tmp.dir.createFile(rt.io(), "h.json", .{});
-    try writeHeadersJsonFile(f, "cookie:session=abc\r\nAuthorization:\tBearer x\r\nAccept:*/*", true);
-    f.close(rt.io());
-    const out = try tmp.dir.readFileAlloc(rt.io(), "h.json", testing.allocator, .unlimited);
-    defer testing.allocator.free(out);
+test "writeHeadersJson redacts secrets written without a space after the colon" {
+    var buf: [1024]u8 = undefined;
+    const out = try headersToString("cookie:session=abc\r\nAuthorization:\tBearer x\r\nAccept:*/*", true, &buf);
     try testing.expect(std.mem.indexOf(u8, out, "session") == null);
     try testing.expect(std.mem.indexOf(u8, out, "Bearer") == null);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "\"value\":\"[redacted]\""));
     try testing.expect(std.mem.indexOf(u8, out, "{\"name\":\"Accept\",\"value\":\"*/*\"}") != null);
+}
+
+test "HAR stays valid JSON for binary request bodies and raw bytes in paths and headers" {
+    const body = "\xff\xd8\xff\xe0";
+    const path = "/caf\xe9/ž";
+    const headers = "X-Name: Jos\xe9";
+    var e = requests.Entry{};
+    e.method[0] = '"';
+    e.method_len = 1;
+    @memcpy(e.path[0..path.len], path);
+    e.path_len = path.len;
+    @memcpy(e.req_headers[0..headers.len], headers);
+    e.req_headers_len = headers.len;
+    @memcpy(e.req_body[0..body.len], body);
+    e.req_body_len = body.len;
+    var src = SliceSource{ .entries = &.{e} };
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try exportHarTo(tmp.dir, "capture.har", &src, "test", "dev.lo", true);
+    const data = try tmp.dir.readFileAlloc(rt.io(), "capture.har", testing.allocator, .limited(4096));
+    defer testing.allocator.free(data);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+    defer parsed.deinit();
+    const captures = parsed.value.object.get("log").?.object.get("entries").?.array.items;
+    const request = captures[0].object.get("request").?.object;
+    try testing.expectEqualStrings("\"", request.get("method").?.string);
+    try testing.expectEqualStrings("https://dev.lo/café/ž", request.get("url").?.string);
+    try testing.expectEqualStrings("José", request.get("headers").?.array.items[0].object.get("value").?.string);
+    const post = request.get("postData").?.object;
+    try testing.expectEqualStrings("base64", post.get("_encoding").?.string);
+    try testing.expectEqualStrings("/9j/4A==", post.get("text").?.string);
 }

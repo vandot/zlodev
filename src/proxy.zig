@@ -172,26 +172,66 @@ const UpstreamConn = struct {
     }
 };
 
+/// Notices a client that closed its connection while a response is being relayed.
+const ClientWatch = struct {
+    ssl: *ssl_c.SSL,
+    sock: compat.socket_t,
+    /// Cleared once the client has sent a pipelined request: that data stays unread
+    /// until the response is done, so the socket no longer tells us anything.
+    active: bool = true,
+
+    /// Call when the client socket is readable. Peeks without blocking, so a partial
+    /// TLS record can't stall the stream and pipelined bytes are left in place.
+    fn isGone(self: *ClientWatch) bool {
+        compat.setBlocking(self.sock, false) catch return false;
+        defer compat.setBlocking(self.sock, true) catch {};
+        var byte: [1]u8 = undefined;
+        const n = ssl_c.SSL_peek(self.ssl, &byte, 1);
+        if (n > 0) {
+            self.active = false;
+            return false;
+        }
+        const gone = switch (ssl_c.SSL_get_error(self.ssl, n)) {
+            ssl_c.SSL_ERROR_WANT_READ, ssl_c.SSL_ERROR_WANT_WRITE => false,
+            else => true,
+        };
+        ssl_c.ERR_clear_error();
+        return gone;
+    }
+};
+
 /// Reads the upstream through poll, so a deadline can end the wait (`error.Timeout`)
 /// and shutdown is noticed within a second. `deadline_ms` 0 = wait until data,
 /// close or shutdown. TLS bytes BoringSSL already decrypted are read without polling.
 const UpstreamReader = struct {
     conn: UpstreamConn,
     deadline_ms: i64 = 0,
+    /// Set while relaying a body: the wait also ends (`error.Closed`) when the client
+    /// goes away, so a quiet stream (SSE) can't pin the worker after its tab closed.
+    client: ?*ClientWatch = null,
 
     pub fn read(self: UpstreamReader, buf: []u8) !usize {
         while (true) {
             const pending = if (self.conn.ssl_conn) |s| ssl_c.SSL_pending(s) > 0 else false;
             if (!pending) {
-                var fds = [1]compat.pollfd{.{ .fd = self.conn.sock.handle, .events = compat.POLL.IN, .revents = 0 }};
+                var fds = [2]compat.pollfd{
+                    .{ .fd = self.conn.sock.handle, .events = compat.POLL.IN, .revents = 0 },
+                    .{ .fd = self.conn.sock.handle, .events = compat.POLL.IN, .revents = 0 },
+                };
+                const watch: ?*ClientWatch = if (self.client) |w| (if (w.active) w else null) else null;
+                if (watch) |w| fds[1].fd = w.sock;
                 const wait_ms: u32 = if (self.deadline_ms == 0) std.math.maxInt(u32) else blk: {
                     const left = self.deadline_ms - rt.milliTimestamp();
                     break :blk if (left > 0) @intCast(left) else 0;
                 };
-                switch (compat.pollWhileRunning(&fds, wait_ms, shutdown.isRunning)) {
+                switch (compat.pollWhileRunning(fds[0..if (watch != null) 2 else 1], wait_ms, shutdown.isRunning)) {
                     .ready => {},
                     .timeout => return error.Timeout,
                     .stopped, .failed => return error.Closed,
+                }
+                if (watch) |w| {
+                    if (fds[1].revents != 0 and w.isGone()) return error.Closed;
+                    if (fds[0].revents == 0) continue;
                 }
             }
             // A TLS record with no application data (session ticket) or half a
@@ -459,6 +499,11 @@ fn connectUpstream(
                 return error.ConnectFailed;
             };
             break :blk compat.tcpConnectTimeout(addr, timeout_ms) catch |e| {
+                // Dev servers that bind `localhost` (Vite) may listen on ::1 only.
+                if (e == error.ConnectionRefused and std.mem.eql(u8, config.target_host, "127.0.0.1")) {
+                    const v6 = std.Io.net.IpAddress.parse("::1", upstream_port) catch unreachable;
+                    if (compat.tcpConnectTimeout(v6, timeout_ms)) |sock| break :blk sock else |_| {}
+                }
                 log.err("component=proxy conn={d} op=upstream_connect host={s} error={any}", .{ conn_id, upstream_host, e });
                 return connectError(e);
             };
@@ -577,7 +622,8 @@ fn handleConnection(
 
         // Determine keep-alive based on HTTP version and Connection header
         const is_http11 = std.mem.eql(u8, version, "HTTP/1.1");
-        const req_hdr_section = req_buf[first_line_end + 2 .. hdr_end];
+        // No headers at all: the request line's CRLF is also the start of the blank line.
+        const req_hdr_section = if (first_line_end + 2 <= hdr_end) req_buf[first_line_end + 2 .. hdr_end] else req_buf[0..0];
         const client_conn = http_wire.getConnectionHeader(req_hdr_section);
         const keep_alive = if (client_conn == .close) false else if (client_conn == .keep_alive) true else is_http11;
 
@@ -968,7 +1014,8 @@ fn handleConnection(
             continue;
         }
 
-        relayResponse(ssl, head, UpstreamReader{ .conn = upstream }, &entry, relay_ctx, &resp_dec, prefetched);
+        var client_watch = ClientWatch{ .ssl = ssl, .sock = client_sock };
+        const relayed_whole = relayResponse(ssl, head, UpstreamReader{ .conn = upstream, .client = &client_watch }, &entry, relay_ctx, &resp_dec, prefetched);
 
         const elapsed = rt.milliTimestamp() - start_time;
         entry.duration_ms = if (elapsed > 0) @intCast(elapsed) else 0;
@@ -979,7 +1026,9 @@ fn handleConnection(
             requests.push(entry);
         }
 
-        if (must_close) return;
+        // After a cut body the client still waits for the rest: closing is the only
+        // way to tell it the response is incomplete.
+        if (must_close or !relayed_whole) return;
 
         // Shorter idle timeout for subsequent requests on this connection
         setSocketTimeout(client_sock, .recv, 15);
@@ -1168,18 +1217,20 @@ const RelayCtx = struct {
 /// (Connection replaced, Set-Cookie Domain rewritten for external routes), then the
 /// body, capturing up to max_body_len into `entry`. `prefetched` holds body bytes an
 /// intercept probe already read (relayed first); for chunked bodies `dec` carries
-/// the probe's decoder state, else it is fresh.
-fn relayResponse(ssl: *ssl_c.SSL, head: http_wire.ResponseHead, upstream: UpstreamReader, entry: *requests.Entry, ctx: RelayCtx, dec: *http_wire.ChunkedDecoder, prefetched: []const u8) void {
-    const sink = SslSink{ .ssl = ssl };
-    sslWriteAll(ssl, head.status_line);
+/// the probe's decoder state, else it is fresh. Returns false when the body was cut
+/// short (upstream closed early, bad chunk framing) or the client went away.
+fn relayResponse(ssl: *ssl_c.SSL, head: http_wire.ResponseHead, upstream: UpstreamReader, entry: *requests.Entry, ctx: RelayCtx, dec: *http_wire.ChunkedDecoder, prefetched: []const u8) bool {
+    var client_failed = false;
+    const sink = SslSink{ .ssl = ssl, .failed = &client_failed };
+    sink.write(head.status_line);
     http_wire.forwardHeaders(head.headers, sink, .{
         .skip = &.{"connection:"},
         .rewrite_set_cookie = ctx.is_external,
         .public_host = ctx.public_host,
     }, ctx.domain);
-    sslWriteAll(ssl, if (ctx.must_close) "Connection: close\r\n" else "Connection: keep-alive\r\n");
-    sslWriteAll(ssl, "\r\n");
-    if (!ctx.has_body) return;
+    sink.write(if (ctx.must_close) "Connection: close\r\n" else "Connection: keep-alive\r\n");
+    sink.write("\r\n");
+    if (!ctx.has_body) return !client_failed;
 
     var read_buf: [16384]u8 = undefined;
     if (ctx.is_chunked) {
@@ -1215,6 +1266,10 @@ fn relayResponse(ssl: *ssl_c.SSL, head: http_wire.ResponseHead, upstream: Upstre
         entry.resp_body_truncated = br.truncated;
         entry.resp_body_total = br.total;
     }
+    if (client_failed) return false;
+    if (ctx.is_chunked) return dec.state == .done;
+    if (ctx.content_length) |cl| return entry.resp_body_total >= cl;
+    return true;
 }
 
 /// Read a read-to-close body into `raw` (starting with `initial`) until `src`
@@ -1235,12 +1290,20 @@ fn probeUntilClose(initial: []const u8, src: anytype, raw: []u8) struct { comple
 }
 
 /// Forwarding sink for `http_wire` over the client TLS connection — relays bytes
-/// to the browser (chunked body, response headers). Write failures are swallowed,
-/// matching `sslWriteAll`; the caller's next write detects the dead connection.
+/// to the browser (chunked body, response headers).
 const SslSink = struct {
     ssl: *ssl_c.SSL,
+    /// Set on the first failed write; later writes are skipped and body relays stop
+    /// reading the upstream, so a closed tab doesn't keep an endless stream running.
+    failed: ?*bool = null,
     pub fn write(self: SslSink, bytes: []const u8) void {
-        sslWriteAll(self.ssl, bytes);
+        if (self.isFailed()) return;
+        if (!sslWrite(self.ssl, bytes)) {
+            if (self.failed) |f| f.* = true;
+        }
+    }
+    pub fn isFailed(self: SslSink) bool {
+        return if (self.failed) |f| f.* else false;
     }
 };
 
@@ -1406,13 +1469,20 @@ pub fn replay(source: *const requests.Entry) void {
     }
 }
 
-fn sslWriteAll(ssl: *ssl_c.SSL, data: []const u8) void {
+/// Write all of `data`; false when the client connection failed.
+fn sslWrite(ssl: *ssl_c.SSL, data: []const u8) bool {
     var written: usize = 0;
     while (written < data.len) {
         const n = ssl_c.SSL_write(ssl, @ptrCast(data[written..].ptr), @intCast(data.len - written));
-        if (n <= 0) return;
+        if (n <= 0) return false;
         written += @as(usize, @intCast(n));
     }
+    return true;
+}
+
+/// `sslWrite` for callers that close the connection next anyway.
+fn sslWriteAll(ssl: *ssl_c.SSL, data: []const u8) void {
+    _ = sslWrite(ssl, data);
 }
 
 fn sslSendError(ssl: *ssl_c.SSL, status: u16, message: []const u8) void {
@@ -1567,13 +1637,14 @@ fn handleWebSocket(
     } else sslWriteAll(ssl, resp_buf[0..resp_total]);
 
     // Log as a WS entry (pinned so it won't be overwritten during long-lived connection)
-    entry.status = 101;
+    // 101, or the upstream's own status when it refused the upgrade.
+    entry.status = http_wire.parseStatus(resp_buf[0 .. ws_line_end orelse resp_total]);
     const elapsed = rt.milliTimestamp() - entry.timestamp;
     entry.duration_ms = if (elapsed > 0) @intCast(elapsed) else 0;
     // Store response headers
     if (std.mem.indexOf(u8, resp_buf[0..resp_total], "\r\n")) |resp_line_end| {
         if (std.mem.indexOf(u8, resp_buf[0..resp_total], "\r\n\r\n")) |resp_hdr_end| {
-            const resp_hdrs = resp_buf[resp_line_end + 2 .. resp_hdr_end];
+            const resp_hdrs = if (resp_line_end + 2 <= resp_hdr_end) resp_buf[resp_line_end + 2 .. resp_hdr_end] else resp_buf[0..0];
             const rh_len = @min(resp_hdrs.len, requests.max_header_len);
             @memcpy(entry.resp_headers[0..rh_len], resp_hdrs[0..rh_len]);
             entry.resp_headers_len = @intCast(rh_len);
@@ -3668,4 +3739,96 @@ test "non-shared WebSocket upgrade refusal is relayed byte-identical" {
     var buf: [1024]u8 = undefined;
     const resp = try px.roundTrip("GET /hmr HTTP/1.1\r\nHost: dev.lo" ++ ws_upgrade_request, "\r\n\r\n", &buf);
     try testing.expectEqualStrings(ws_refusal_response, resp);
+}
+
+test "a request without any headers is answered" {
+    var up = FakeUpstream{ .listener = undefined, .bodiless = "" };
+    try up.start(18931);
+    defer up.stop();
+    var px: ProxyHarness = undefined;
+    try px.start(18930, 18931);
+    defer px.stop();
+    var buf: [1024]u8 = undefined;
+    const resp = try px.roundTrip("GET / HTTP/1.0\r\n\r\n", "ok", &buf);
+    try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
+}
+
+test "WebSocket refusal without headers is relayed and recorded with its status" {
+    const prev = freshRing();
+    const refusal = "HTTP/1.1 401 Unauthorized\r\n\r\n";
+    var up = RecordingUpstream{ .response = refusal };
+    try up.start(18933);
+    defer up.stop();
+    var px: ProxyHarness = undefined;
+    try px.start(18932, 18933);
+    defer px.stop();
+    var buf: [1024]u8 = undefined;
+    try testing.expectEqualStrings(refusal, try px.roundTrip("GET /ws HTTP/1.1\r\nHost: dev.lo" ++ ws_upgrade_request, "\r\n\r\n", &buf));
+    var entry: requests.Entry = undefined;
+    try waitNewestEntry(prev, &entry);
+    try testing.expectEqual(@as(u16, 401), entry.status);
+}
+
+test "a response the upstream cuts short closes the client connection at once" {
+    for ([_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n64\r\npartial",
+    }) |response| {
+        var up = RecordingUpstream{ .response = response };
+        try up.start(18935);
+        defer up.stop();
+        var px: ProxyHarness = undefined;
+        try px.start(18934, 18935);
+        defer px.stop();
+        var buf: [1024]u8 = undefined;
+        const t0 = rt.milliTimestamp();
+        _ = try px.roundTrip("GET / HTTP/1.1\r\nHost: dev.lo\r\n\r\n", "partial", &buf);
+        try testing.expect(ssl_c.SSL_read(px.client, &buf, buf.len) <= 0);
+        try testing.expect(rt.milliTimestamp() - t0 < 3000);
+    }
+}
+
+test "a quiet stream frees its worker when the client goes away" {
+    // One event, then 20s of silence with the upstream connection open.
+    var up = RecordingUpstream{
+        .response = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n",
+        .response2 = "data: 2\n\n",
+        .gap_ms = 20_000,
+    };
+    try up.start(18937);
+    defer up.stop();
+    var px: ProxyHarness = undefined;
+    try px.start(18936, 18937);
+    var buf: [1024]u8 = undefined;
+    _ = try px.roundTrip("GET /events HTTP/1.1\r\nHost: dev.lo\r\n\r\n", "data: 1\n\n", &buf);
+    const t0 = rt.milliTimestamp();
+    px.stop(); // closes the client, then joins the worker
+    try testing.expect(rt.milliTimestamp() - t0 < 3000);
+}
+
+test "a pipelined request doesn't end the response still being relayed" {
+    var up = RecordingUpstream{
+        .response = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab",
+        .response2 = "cd",
+        .gap_ms = 500,
+    };
+    try up.start(18939);
+    defer up.stop();
+    var px: ProxyHarness = undefined;
+    try px.start(18938, 18939);
+    defer px.stop();
+    const req = "GET / HTTP/1.1\r\nHost: dev.lo\r\n\r\n";
+    var buf: [1024]u8 = undefined;
+    _ = try px.roundTrip(req, "ab", &buf);
+    try testing.expect(ssl_c.SSL_write(px.client, req, req.len) == req.len);
+    const rest = try px.readResponses(1, "cd", &buf);
+    try testing.expect(std.mem.startsWith(u8, rest, "cd"));
+}
+
+test "a dev server listening on ::1 only is reached" {
+    const listener = compat.tcpListen(try std.Io.net.IpAddress.parse("::1", 18941)) catch return error.SkipZigTest;
+    defer compat.closeSocket(listener);
+    const config = ProxyConfig{ .target_host = "127.0.0.1", .target_port = 18941, .listen_addr = "", .cert_path = "", .key_path = "", .ca_path = "", .server_ident = "test" };
+    const conn = try connectUpstream(false, "127.0.0.1", 18941, &config, null, 1);
+    conn.close();
 }

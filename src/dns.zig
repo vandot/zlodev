@@ -86,6 +86,7 @@ fn decodeName(data: []const u8, name_start: usize, name_end: usize, buf: []u8) [
         if (label_len >= 0xC0) break; // compression pointer — stop decoding
         pos += 1;
         if (out > 0) {
+            if (out == buf.len) break;
             buf[out] = '.';
             out += 1;
         }
@@ -893,4 +894,16 @@ test "systemProbe on Linux is the zlodev0 address on port 53" {
     const p = systemProbe();
     try std.testing.expectEqualStrings("192.0.0.8", p.ip);
     try std.testing.expectEqual(@as(u16, 53), p.port);
+}
+
+test "decodeName stops at the buffer end for a name over 255 bytes" {
+    var query: [512]u8 = @splat(0);
+    var pos: usize = 12;
+    for ([_]u8{ 63, 63, 63, 62, 1, 1 }) |len| {
+        query[pos] = len;
+        @memset(query[pos + 1 ..][0..len], 'a');
+        pos += 1 + len;
+    }
+    var buf: [256]u8 = undefined;
+    try testing.expectEqual(buf.len, decodeName(&query, 12, pos + 1, &buf).len);
 }
