@@ -242,12 +242,29 @@ fn findVisibleLocked(id: EntryId) ?*Entry {
     return if (entry.state == .deleted) null else entry;
 }
 
+/// `finishEntry` from the worker's own copy, with what the bytes alone don't say:
+/// full body size and truncation.
+pub fn finishFrom(id: EntryId, entry: *const Entry, duration_ms: u64) void {
+    mutex.lockUncancelable(rt.io());
+    defer mutex.unlock(rt.io());
+    const e = findLocked(id) orelse return;
+    e.resp_headers_truncated = entry.resp_headers_truncated;
+    e.resp_body_truncated = entry.resp_body_truncated;
+    e.resp_body_total = entry.resp_body_total;
+    if (entry.too_large_to_intercept) e.too_large_to_intercept = true;
+    finishLocked(e, entry.status, duration_ms, entry.getRespHeaders(), entry.getRespBody());
+}
+
 /// Update a pinned entry in-place (thread-safe) and unpin it.
 /// req_body is not updated here — it's already set during pushAndPin (and may have been edited).
 pub fn finishEntry(id: EntryId, status: u16, duration_ms: u64, resp_headers: []const u8, resp_body: []const u8) void {
     mutex.lockUncancelable(rt.io());
     defer mutex.unlock(rt.io());
     const e = findLocked(id) orelse return;
+    finishLocked(e, status, duration_ms, resp_headers, resp_body);
+}
+
+fn finishLocked(e: *Entry, status: u16, duration_ms: u64, resp_headers: []const u8, resp_body: []const u8) void {
     e.status = status;
     e.duration_ms = duration_ms;
     const rh_len = @min(resp_headers.len, max_header_len);
@@ -1157,4 +1174,17 @@ test "finishFailed records status and reason and unpins a held entry" {
     try testing.expectEqual(@as(u64, 1000), out.duration_ms);
     try testing.expectEqualStrings("no response within 1s", out.getError());
     try testing.expect(!out.pinned);
+}
+
+test "finishFrom keeps the full size and truncation of the response" {
+    clearAll();
+    defer clearAll();
+    const id = pushAndPin(.{}).?;
+    var done: Entry = .{ .status = 200, .resp_body_truncated = true, .resp_body_total = 100_000, .resp_headers_truncated = true };
+    done.resp_body_len = max_body_len;
+    finishFrom(id, &done, 5);
+    var got: Entry = undefined;
+    try testing.expect(copyById(id, &got));
+    try testing.expect(got.resp_body_truncated and got.resp_headers_truncated and !got.pinned);
+    try testing.expectEqual(@as(u64, 100_000), got.resp_body_total);
 }

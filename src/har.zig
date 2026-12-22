@@ -606,3 +606,35 @@ test "HAR stays valid JSON for binary request bodies and raw bytes in paths and 
     try testing.expectEqualStrings("base64", post.get("_encoding").?.string);
     try testing.expectEqualStrings("/9j/4A==", post.get("text").?.string);
 }
+
+test "fuzz: a HAR export is valid JSON whatever was captured" {
+    const fuzz = @import("fuzz.zig");
+    var f = fuzz.Fuzzer.init();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..100) |_| {
+        var entries: [5]requests.Entry = @splat(.{});
+        for (&entries) |*e| {
+            e.method_len = @intCast(f.upTo(e.method.len));
+            f.bytes(e.method[0..e.method_len]);
+            e.path_len = @intCast(f.upTo(e.path.len));
+            f.bytes(e.path[0..e.path_len]);
+            e.req_headers_len = @intCast(f.upTo(300));
+            f.bytes(e.req_headers[0..e.req_headers_len]);
+            e.resp_headers_len = @intCast(f.upTo(300));
+            f.bytes(e.resp_headers[0..e.resp_headers_len]);
+            e.req_body_len = @intCast(f.upTo(300));
+            f.bytes(e.req_body[0..e.req_body_len]);
+            e.resp_body_len = @intCast(f.upTo(300));
+            f.bytes(e.resp_body[0..e.resp_body_len]);
+            e.req_body_truncated = f.chance(2);
+            e.resp_body_truncated = f.chance(2);
+        }
+        var src = SliceSource{ .entries = &entries };
+        try exportHarTo(tmp.dir, "f.har", &src, "test", "dev.lo", f.chance(2));
+        const data = try tmp.dir.readFileAlloc(rt.io(), "f.har", testing.allocator, .limited(1024 * 1024));
+        defer testing.allocator.free(data);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, data, .{});
+        parsed.deinit();
+    }
+}

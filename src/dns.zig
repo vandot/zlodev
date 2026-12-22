@@ -792,7 +792,8 @@ test "parseQuestion rejects compression pointers" {
     // Craft a packet with a compression pointer (0xC0) where a label length should be
     var pkt: [20]u8 = @splat(0);
     // Header (12 bytes)
-    pkt[4] = 0; pkt[5] = 1; // QDCOUNT = 1
+    pkt[4] = 0;
+    pkt[5] = 1; // QDCOUNT = 1
     // QNAME starting at byte 12: compression pointer instead of label
     pkt[12] = 0xC0; // compression pointer
     pkt[13] = 0x00; // pointer offset
@@ -855,11 +856,11 @@ test "nmcliArgs modify updates the existing connection in place" {
     const cmd = try nmcliArgs(std.testing.allocator, .modify, "192.0.0.8", "lo");
     defer cmd.deinit(std.testing.allocator);
     const want = [_][]const u8{
-        "sudo",                   "nmcli",              "connection",     "modify",
-        "zlodev",                 "ipv4.method",        "manual",         "ipv4.addresses",
-        "192.0.0.8/32",           "ipv4.never-default", "yes",            "ipv4.dns",
-        "192.0.0.8",              "ipv4.dns-search",    "~lo",            "ipv6.method",
-        "disabled",               "connection.autoconnect", "yes",
+        "sudo",         "nmcli",                  "connection", "modify",
+        "zlodev",       "ipv4.method",            "manual",     "ipv4.addresses",
+        "192.0.0.8/32", "ipv4.never-default",     "yes",        "ipv4.dns",
+        "192.0.0.8",    "ipv4.dns-search",        "~lo",        "ipv6.method",
+        "disabled",     "connection.autoconnect", "yes",
     };
     try std.testing.expectEqual(want.len, cmd.argv().len);
     for (want, cmd.argv()) |w, got| try std.testing.expectEqualStrings(w, got);
@@ -906,4 +907,31 @@ test "decodeName stops at the buffer end for a name over 255 bytes" {
     }
     var buf: [256]u8 = undefined;
     try testing.expectEqual(buf.len, decodeName(&query, 12, pos + 1, &buf).len);
+}
+
+test "fuzz: damaged queries never crash the responder" {
+    const fuzz = @import("fuzz.zig");
+    // A name of 256 characters: one more than DNS allows.
+    const label = "\x3f" ++ @as([63]u8, @splat('a'));
+    const long = "\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" ++ label ++ label ++ label ++
+        "\x3e" ++ @as([62]u8, @splat('a')) ++ "\x01a\x01a\x00\x00\x01\x00\x01";
+    const corpus = [_][]const u8{
+        "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03dev\x02lo\x00\x00\x01\x00\x01",
+        "\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02lo\x00\x00\x1c\x00\x01",
+        long,
+    };
+    const inserts = [_][]const u8{ "\x00", "\xc0\x0c", "\x3f", "\x01a", "\x01a\x01a\x01a", "\x02lo\x00", "\x40" };
+    log.mute();
+    defer log.unmute();
+    var f = fuzz.Fuzzer.init();
+    for (0..30_000) |_| {
+        var buf: [512]u8 = undefined;
+        const query = f.mutate(&corpus, &inserts, &buf);
+        if (query.len < 12) continue; // the server drops these
+        const question = parseQuestion(query) orelse continue;
+        var out: [512]u8 = undefined;
+        const n = buildResponse(query, question, parseHeader(query), "lo", &out);
+        try testing.expect(n <= out.len);
+        if (n > 0) try testing.expectEqualSlices(u8, query[0..2], out[0..2]);
+    }
 }

@@ -375,14 +375,16 @@ pub fn readResponseHeadResult(src: anytype, buf: []u8) HeadResult {
             continue;
         }
 
-        return .{ .head = .{
-            .status = status,
-            .status_line = buf[0 .. first_line_end + 2],
-            // A headerless response (status line immediately followed by CRLFCRLF) has
-            // first_line_end == hdr_end — yield an empty header block, not a bad slice.
-            .headers = if (first_line_end + 2 <= hdr_end) buf[first_line_end + 2 .. hdr_end] else buf[0..0],
-            .initial_body = if (body_start < total) buf[body_start..total] else buf[0..0],
-        } };
+        return .{
+            .head = .{
+                .status = status,
+                .status_line = buf[0 .. first_line_end + 2],
+                // A headerless response (status line immediately followed by CRLFCRLF) has
+                // first_line_end == hdr_end — yield an empty header block, not a bad slice.
+                .headers = if (first_line_end + 2 <= hdr_end) buf[first_line_end + 2 .. hdr_end] else buf[0..0],
+                .initial_body = if (body_start < total) buf[body_start..total] else buf[0..0],
+            },
+        };
     }
 }
 
@@ -1365,5 +1367,121 @@ test "readResponseHeadResult returns the head" {
     switch (readResponseHeadResult(&reader, &buf)) {
         .head => |h| try testing.expectEqual(@as(u16, 201), h.status),
         else => return error.TestUnexpectedResult,
+    }
+}
+
+const fuzz = @import("fuzz.zig");
+
+/// Collects output for comparison; drops what doesn't fit.
+const FuzzSink = struct {
+    buf: []u8,
+    len: *usize,
+    pub fn write(self: FuzzSink, data: []const u8) void {
+        const n = @min(data.len, self.buf.len - self.len.*);
+        @memcpy(self.buf[self.len.*..][0..n], data[0..n]);
+        self.len.* += n;
+    }
+};
+
+/// Hands out `data` in reads of random size.
+const FuzzSource = struct {
+    f: *fuzz.Fuzzer,
+    data: []const u8,
+    pos: *usize,
+    pub fn read(self: FuzzSource, buf: []u8) !usize {
+        const left = self.data.len - self.pos.*;
+        if (left == 0) return 0;
+        const n = 1 + self.f.upTo(@min(left, buf.len) - 1);
+        @memcpy(buf[0..n], self.data[self.pos.*..][0..n]);
+        self.pos.* += n;
+        return n;
+    }
+};
+
+test "fuzz: header helpers and rewrites survive damaged headers" {
+    var f = fuzz.Fuzzer.init();
+    var buf: [1024]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    for (0..30_000) |_| {
+        const h = f.mutate(if (f.chance(2)) &fuzz.requests else &fuzz.responses, &fuzz.tokens, &buf);
+        _ = getHeaderValue(h, "host:");
+        _ = getConnectionHeader(h);
+        _ = getContentLength(h);
+        _ = isChunkedEncoding(h);
+        _ = isWebSocketUpgrade(h);
+        _ = parseStatus(h);
+        _ = sameSiteHost(h, "dev.lo");
+        var len: usize = 0;
+        forwardHeaders(h, FuzzSink{ .buf = &out, .len = &len }, .{
+            .skip = &.{"cookie:"},
+            .rewrite_set_cookie = f.chance(2),
+            .public_host = if (f.chance(2)) "x.example.com" else null,
+        }, "dev.lo");
+        var lines = std.mem.splitSequence(u8, out[0..len], "\r\n");
+        while (lines.next()) |line| try testing.expect(!std.ascii.startsWithIgnoreCase(line, "cookie:"));
+    }
+}
+
+test "fuzz: a response head parses the same however the reads are split" {
+    var f = fuzz.Fuzzer.init();
+    var data_buf: [1024]u8 = undefined;
+    for (0..20_000) |_| {
+        const data = f.mutate(&fuzz.responses, &fuzz.tokens, &data_buf);
+        var a_buf: [512]u8 = undefined;
+        var b_buf: [512]u8 = undefined;
+        var a_pos: usize = 0;
+        var b_pos: usize = 0;
+        const a = readResponseHeadResult(FuzzSource{ .f = &f, .data = data, .pos = &a_pos }, &a_buf);
+        const b = readResponseHeadResult(FuzzSource{ .f = &f, .data = data, .pos = &b_pos }, &b_buf);
+        try testing.expectEqual(std.meta.activeTag(a), std.meta.activeTag(b));
+        if (a == .head) {
+            try testing.expectEqual(a.head.status, b.head.status);
+            try testing.expectEqualStrings(a.head.headers, b.head.headers);
+        }
+    }
+}
+
+test "fuzz: chunked bodies decode the same however the bytes are split" {
+    var f = fuzz.Fuzzer.init();
+    for (0..10_000) |_| {
+        var body: [300]u8 = undefined;
+        const want = body[0..f.upTo(body.len)];
+        f.bytes(want);
+        var wire: [2048]u8 = undefined;
+        var w = std.Io.Writer.fixed(&wire);
+        var pos: usize = 0;
+        while (pos < want.len) {
+            const n = 1 + f.upTo(want.len - pos - 1);
+            try w.print("{x}{s}\r\n", .{ n, if (f.chance(3)) ";ext=1" else "" });
+            try w.writeAll(want[pos..][0..n]);
+            try w.writeAll("\r\n");
+            pos += n;
+        }
+        try w.writeAll(if (f.chance(3)) "0\r\nTrailer: x\r\n\r\n" else "0\r\n\r\n");
+        const valid_len = w.buffered().len;
+        try w.writeAll("NEXT");
+        const damaged = f.chance(2);
+        var mut_buf: [2100]u8 = undefined;
+        const msg = if (damaged) f.mutate(&.{w.buffered()}, &fuzz.tokens, &mut_buf) else w.buffered();
+
+        var whole_out: [400]u8 = undefined;
+        var whole = ChunkedDecoder{};
+        const used = whole.feed(msg, &whole_out);
+        if (!damaged) {
+            try testing.expectEqual(ChunkState.done, whole.state);
+            try testing.expectEqual(valid_len, used);
+            try testing.expectEqualSlices(u8, want, whole_out[0..whole.captured]);
+        }
+
+        var split_out: [400]u8 = undefined;
+        var split = ChunkedDecoder{};
+        var at: usize = 0;
+        while (at < msg.len and !split.finished()) {
+            at += split.feed(msg[at..][0 .. 1 + f.upTo(msg.len - at - 1)], &split_out);
+        }
+        try testing.expectEqual(whole.state, split.state);
+        try testing.expectEqual(used, at);
+        try testing.expectEqual(whole.decoded_total, split.decoded_total);
+        try testing.expectEqualSlices(u8, whole_out[0..whole.captured], split_out[0..split.captured]);
     }
 }
