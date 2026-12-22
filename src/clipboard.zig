@@ -221,3 +221,46 @@ test "buildCurl keeps shell characters in the path and method inside quotes" {
         buildCurl(&e, "dev.lo", &buf).?,
     );
 }
+
+test "fuzz: a copied curl command is always one safely quoted line of arguments" {
+    const fuzz = @import("fuzz.zig");
+    var f = fuzz.Fuzzer.init();
+    var scratch: [64]u8 = undefined;
+    for (0..20_000) |_| {
+        const method = scratch[0 .. 1 + f.upTo(9)];
+        const path = scratch[10 .. 11 + f.upTo(20)];
+        const body = scratch[40..][0..f.upTo(20)];
+        f.bytes(&scratch);
+        const e = curlEntry(method, path, "Host: dev.lo\r\n", body);
+        var buf: [1024]u8 = undefined;
+        const cmd = buildCurl(&e, "dev.lo", &buf).?;
+
+        // Read it as a shell would: outside quotes only plain option text may appear.
+        var last: [256]u8 = undefined;
+        var last_len: usize = 0;
+        var quoted = false;
+        var i: usize = 0;
+        while (i < cmd.len) : (i += 1) {
+            const ch = cmd[i];
+            if (ch == '\'') {
+                quoted = !quoted;
+                continue;
+            }
+            if (!quoted) {
+                if (ch == ' ') {
+                    last_len = 0;
+                    continue;
+                }
+                if (ch == '\\') {
+                    i += 1;
+                    try std.testing.expectEqual(@as(u8, '\''), cmd[i]);
+                } else try std.testing.expect(std.ascii.isAlphanumeric(ch) or ch == '-');
+            }
+            last[last_len] = cmd[i];
+            last_len += 1;
+        }
+        try std.testing.expect(!quoted);
+        try std.testing.expect(std.mem.startsWith(u8, last[0..last_len], "https://dev.lo"));
+        try std.testing.expectEqualSlices(u8, path, last["https://dev.lo".len..last_len]);
+    }
+}
