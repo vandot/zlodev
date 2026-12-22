@@ -5,6 +5,30 @@ const http_wire = @import("http_wire.zig");
 
 pub const CopyResult = enum { copied, truncated, missing };
 
+fn append(out: []u8, pos: *usize, data: []const u8, truncated: *bool) void {
+    const n = @min(data.len, out.len - pos.*);
+    @memcpy(out[pos.*..][0..n], data[0..n]);
+    pos.* += n;
+    if (n < data.len) truncated.* = true;
+}
+
+/// Append `data` for use inside single quotes in a POSIX shell.
+fn appendEscaped(out: []u8, pos: *usize, data: []const u8, truncated: *bool) void {
+    var it = std.mem.splitScalar(u8, data, '\'');
+    append(out, pos, it.first(), truncated);
+    while (it.next()) |part| {
+        append(out, pos, "'\\''", truncated);
+        append(out, pos, part, truncated);
+    }
+}
+
+/// Append `data` as one single-quoted shell word.
+fn appendQuoted(out: []u8, pos: *usize, data: []const u8, truncated: *bool) void {
+    append(out, pos, "'", truncated);
+    appendEscaped(out, pos, data, truncated);
+    append(out, pos, "'", truncated);
+}
+
 /// Copy a request as a curl command to the clipboard. Refuses (`.truncated`) when
 /// the capture is cut, since the command would send something else.
 /// The curl command for `entry` in `out`, or null when it doesn't fit. The URL
@@ -13,34 +37,20 @@ pub fn buildCurl(entry: *const requests.Entry, domain: []const u8, out: []u8) ?[
     var pos: usize = 0;
     var truncated = false;
 
-    const append = struct {
-        fn f(b: []u8, p: *usize, data: []const u8, trunc: *bool) void {
-            const space = b.len - p.*;
-            const n = @min(data.len, space);
-            @memcpy(b[p.*..][0..n], data[0..n]);
-            p.* += n;
-            if (n < data.len) trunc.* = true;
-        }
-    }.f;
-
-    const appendByte = struct {
-        fn f(b: []u8, p: *usize, ch: u8, trunc: *bool) void {
-            if (p.* < b.len) {
-                b[p.*] = ch;
-                p.* += 1;
-            } else {
-                trunc.* = true;
-            }
-        }
-    }.f;
-
     append(out, &pos, "curl -k", &truncated);
 
     // Method (skip -X for GET since it's the default)
     const method = entry.getMethod();
-    if (!std.mem.eql(u8, method, "GET")) {
+    if (!std.mem.eql(u8, method, "GET")) method: {
         append(out, &pos, " -X ", &truncated);
-        append(out, &pos, method, &truncated);
+        // Off the wire, so it can hold shell characters; plain names stay unquoted.
+        for (method) |ch| {
+            if (!std.ascii.isAlphanumeric(ch)) break;
+        } else {
+            append(out, &pos, method, &truncated);
+            break :method;
+        }
+        appendQuoted(out, &pos, method, &truncated);
     }
 
     // Headers
@@ -49,29 +59,15 @@ pub fn buildCurl(entry: *const requests.Entry, domain: []const u8, out: []u8) ?[
     while (hdr_iter.next()) |header| {
         if (header.len == 0) continue;
         if (header.len >= 5 and containsIgnoreCase(header[0..5], "host:")) continue;
-        append(out, &pos, " -H '", &truncated);
-        for (header) |ch| {
-            if (ch == '\'') {
-                append(out, &pos, "'\\''", &truncated);
-            } else {
-                appendByte(out, &pos, ch, &truncated);
-            }
-        }
-        appendByte(out, &pos, '\'', &truncated);
+        append(out, &pos, " -H ", &truncated);
+        appendQuoted(out, &pos, header, &truncated);
     }
 
     // Body
     const body = entry.getReqBody();
     if (body.len > 0) {
-        append(out, &pos, " --data-raw '", &truncated);
-        for (body) |ch| {
-            if (ch == '\'') {
-                append(out, &pos, "'\\''", &truncated);
-            } else {
-                appendByte(out, &pos, ch, &truncated);
-            }
-        }
-        appendByte(out, &pos, '\'', &truncated);
+        append(out, &pos, " --data-raw ", &truncated);
+        appendQuoted(out, &pos, body, &truncated);
     }
 
     // URL
@@ -80,8 +76,9 @@ pub fn buildCurl(entry: *const requests.Entry, domain: []const u8, out: []u8) ?[
     const url_host = if (http_wire.sameSiteHost(host_only, domain)) host_only else domain;
     append(out, &pos, " 'https://", &truncated);
     append(out, &pos, url_host, &truncated);
-    append(out, &pos, entry.getPath(), &truncated);
-    appendByte(out, &pos, '\'', &truncated);
+    // Browsers send `'` in paths unencoded; unescaped it would end the quoting.
+    appendEscaped(out, &pos, entry.getPath(), &truncated);
+    append(out, &pos, "'", &truncated);
 
     // A command that didn't fit would send something else.
     if (truncated) return null;
@@ -214,4 +211,13 @@ test "buildCurl strips the port from the Host" {
     const e = curlEntry("GET", "/", "Host: api.dev.lo:443\r\n", "");
     var buf: [1024]u8 = undefined;
     try std.testing.expect(std.mem.endsWith(u8, buildCurl(&e, "dev.lo", &buf).?, " 'https://api.dev.lo/'"));
+}
+
+test "buildCurl keeps shell characters in the path and method inside quotes" {
+    const e = curlEntry("A|sh$IFS-c", "/x'$(id)'y", "Host: dev.lo\r\nX-A: it's\r\n", "a'b");
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "curl -k -X 'A|sh$IFS-c' -H 'X-A: it'\\''s' --data-raw 'a'\\''b' 'https://dev.lo/x'\\''$(id)'\\''y'",
+        buildCurl(&e, "dev.lo", &buf).?,
+    );
 }
