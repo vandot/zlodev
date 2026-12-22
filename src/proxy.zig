@@ -2466,15 +2466,11 @@ const RecordingUpstream = struct {
 
 /// Comptime `s` repeated `n` times (Zig 0.17 dropped the `**` operator).
 fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    // Not a comptime copy loop: 30,000 copies took minutes to compile.
     const T = struct {
-        const value: [s.len * n]u8 = blk: {
-            @setEvalBranchQuota(10 * s.len * n + 1000);
-            var out: [s.len * n]u8 = undefined;
-            for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
-            break :blk out;
-        };
+        const value: [n][s.len]u8 = @splat(s[0..s.len].*);
     };
-    return &T.value;
+    return @ptrCast(&T.value);
 }
 
 /// Empty the shared entry ring so the next request's entry is found by count
