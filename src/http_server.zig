@@ -116,7 +116,7 @@ fn handleRequest(stream: compat.SocketStream, domain: []const u8, ca_pem_path: [
     defer stream.close();
 
     // Read request
-    var buf: [4096]u8 = undefined;
+    var buf: [16384]u8 = undefined;
     var total: usize = 0;
     while (total < buf.len) {
         const n = stream.read(buf[total..]) catch |e| {
@@ -133,7 +133,10 @@ fn handleRequest(stream: compat.SocketStream, domain: []const u8, ca_pem_path: [
     if (total == 0) return;
 
     // Parse request line to get path
-    const first_line_end = std.mem.indexOf(u8, buf[0..total], "\r\n") orelse return;
+    const first_line_end = std.mem.indexOf(u8, buf[0..total], "\r\n") orelse {
+        sendError(stream, "414 URI Too Long");
+        return;
+    };
     const request_line = buf[0..first_line_end];
 
     // Extract method and path
@@ -171,14 +174,14 @@ fn handleRequest(stream: compat.SocketStream, domain: []const u8, ca_pem_path: [
             }
         }
         // Redirect to HTTPS
-        var resp_buf: [1024]u8 = undefined;
-        const response = std.fmt.bufPrint(&resp_buf,
-            "HTTP/1.1 302 Found\r\n" ++
-                "Content-Type: text/plain; charset=utf-8\r\n" ++
-                "Location: https://{s}{s}\r\n" ++
-                "Content-Length: 0\r\n" ++
-                "\r\n", .{ redirectHost(http_wire.getHeaderValue(req_headers, "host:"), domain), path }) catch return;
-        stream.writeAll(response) catch return;
+        // Written in parts: OAuth callback URLs run to several KB.
+        const host = redirectHost(http_wire.getHeaderValue(req_headers, "host:"), domain);
+        for ([_][]const u8{
+            "HTTP/1.1 302 Found\r\nContent-Type: text/plain; charset=utf-8\r\nLocation: https://",
+            host,
+            path,
+            "\r\nContent-Length: 0\r\n\r\n",
+        }) |part| stream.writeAll(part) catch return;
     }
 }
 
@@ -336,4 +339,31 @@ test "redirectHost falls back to the domain for other or missing hosts" {
     try std.testing.expectEqualStrings("dev.lo", redirectHost("dev.lo.evil.com", "dev.lo"));
     try std.testing.expectEqualStrings("dev.lo", redirectHost(null, "dev.lo"));
     try std.testing.expectEqualStrings("dev.lo", redirectHost("", "dev.lo"));
+}
+
+test "a redirect carries a URL of several KB" {
+    const listener = try compat.tcpListen(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 18921));
+    defer compat.closeSocket(listener);
+    const client = compat.SocketStream{ .handle = try compat.tcpConnect(try std.Io.net.IpAddress.parseIp4("127.0.0.1", 18921)) };
+    defer client.close();
+    const conn = try compat.accept(listener);
+
+    var path: [6000]u8 = @splat('a');
+    path[0] = '/';
+    try client.writeAll("GET ");
+    try client.writeAll(&path);
+    try client.writeAll(" HTTP/1.1\r\nHost: dev.lo\r\n\r\n");
+    _ = http_workers.fetchAdd(1, .acq_rel); // handleRequest releases it
+    handleRequest(.{ .handle = conn.sock }, "dev.lo", "", "");
+
+    var buf: [8192]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = client.read(buf[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..total], "HTTP/1.1 302 Found\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..total], "Location: https://dev.lo/aaa") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..total], path[1..] ++ "\r\n") != null);
 }
