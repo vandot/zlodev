@@ -37,7 +37,7 @@ zig test tests/install.zig           # run install/uninstall tests
 zig test tests/integration.zig       # run integration tests (needs running zlodev + httpbin, see CI)
 ```
 
-No `zig build test` step. Tests run per-file w/ `zig test src/<file>.zig`, except `proxy.zig`, `cert.zig` and `share_probe.zig`, which need translated BoringSSL headers → run via `zig build test-c` (share_probe root filtered to tests named `share_probe: …`, to exclude tests from imported modules); `tui.zig` (needs vaxis + proxy) → `zig build test-tui` (runs only tests named `tui: …`).
+No `zig build test` step. Tests run per-file w/ `zig test src/<file>.zig`, except `proxy.zig`, `cert.zig` and `share_probe.zig`, which need translated BoringSSL headers → run via `zig build test-c` (each root filtered to its own tests; `client_tls.zig` runs with proxy); `tui.zig` (needs vaxis + proxy) → `zig build test-tui` (runs only tests named `tui: …`). Without a filter a file also runs tests of its imports; CI adds `--test-filter <file>.test.`, so a new file with tests needs its own CI step. RSA keys are shared in tests (`testServerKey` in proxy.zig, three rotating keys behind `generateRsaKey` in cert.zig): generating one takes seconds in Debug.
 
 ## Architecture
 

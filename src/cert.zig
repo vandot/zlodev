@@ -51,6 +51,11 @@ pub fn getCaDerPath(buf: []u8, domain: []const u8) ![]const u8 {
 // --- OpenSSL C API helpers ---
 
 fn generateRsaKey() !*c.EVP_PKEY {
+    if (builtin.is_test) return nextTestKey();
+    return newRsaKey();
+}
+
+fn newRsaKey() !*c.EVP_PKEY {
     const ctx = c.EVP_PKEY_CTX_new_id(c.EVP_PKEY_RSA, null) orelse return error.KeyGenFailed;
     defer c.EVP_PKEY_CTX_free(ctx);
 
@@ -865,6 +870,20 @@ fn getFingerprint(ca_path: []const u8) ![40]u8 {
     return hex;
 }
 
+
+var test_keys: [3]?*c.EVP_PKEY = @splat(null);
+var test_key_next: usize = 0;
+
+/// Tests take turns on three keys, because generating one takes seconds in Debug.
+/// Any three keys in a row differ, so a CA, its leaf and the renewed leaf do too.
+fn nextTestKey() !*c.EVP_PKEY {
+    const slot = &test_keys[test_key_next];
+    test_key_next = (test_key_next + 1) % test_keys.len;
+    const key = slot.* orelse try newRsaKey();
+    slot.* = key;
+    _ = c.EVP_PKEY_up_ref(key); // the caller frees its own reference
+    return key;
+}
 
 fn testKey() !*c.EVP_PKEY {
     return generateRsaKey();

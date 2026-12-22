@@ -2154,16 +2154,24 @@ fn testServerCtx() !*ssl_c.SSL_CTX {
 
 const TestServer = struct { ctx: *ssl_c.SSL_CTX, cert: *ssl_c.X509 };
 
-/// Self-signed RSA server context. With `name`, the cert carries CN and SAN
-/// DNS:`name`, so hostname verification can match it. Caller frees both.
-fn testServer(name: ?[:0]const u8) !TestServer {
+var test_server_key: ?*ssl_c.EVP_PKEY = null;
+
+/// One RSA key for every test server, made on first use and kept until the process
+/// ends: generating one takes seconds in Debug. Call from the test's own thread.
+fn testServerKey() !*ssl_c.EVP_PKEY {
+    if (test_server_key) |key| return key;
     const kctx = ssl_c.EVP_PKEY_CTX_new_id(ssl_c.EVP_PKEY_RSA, null) orelse return error.KeyGen;
     defer ssl_c.EVP_PKEY_CTX_free(kctx);
     if (ssl_c.EVP_PKEY_keygen_init(kctx) != 1) return error.KeyGen;
     if (ssl_c.EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, 2048) != 1) return error.KeyGen;
-    var pkey: ?*ssl_c.EVP_PKEY = null;
-    if (ssl_c.EVP_PKEY_keygen(kctx, &pkey) != 1) return error.KeyGen;
-    defer ssl_c.EVP_PKEY_free(pkey);
+    if (ssl_c.EVP_PKEY_keygen(kctx, &test_server_key) != 1) return error.KeyGen;
+    return test_server_key orelse error.KeyGen;
+}
+
+/// Self-signed RSA server context. With `name`, the cert carries CN and SAN
+/// DNS:`name`, so hostname verification can match it. Caller frees both.
+fn testServer(name: ?[:0]const u8) !TestServer {
+    const pkey = try testServerKey();
 
     const x509 = ssl_c.X509_new() orelse return error.Cert;
     errdefer ssl_c.X509_free(x509);
@@ -2458,15 +2466,11 @@ const RecordingUpstream = struct {
 
 /// Comptime `s` repeated `n` times (Zig 0.17 dropped the `**` operator).
 fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    // Not a comptime copy loop: 30,000 copies took minutes to compile.
     const T = struct {
-        const value: [s.len * n]u8 = blk: {
-            @setEvalBranchQuota(10 * s.len * n + 1000);
-            var out: [s.len * n]u8 = undefined;
-            for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
-            break :blk out;
-        };
+        const value: [n][s.len]u8 = @splat(s[0..s.len].*);
     };
-    return &T.value;
+    return @ptrCast(&T.value);
 }
 
 /// Empty the shared entry ring so the next request's entry is found by count

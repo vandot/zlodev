@@ -65,10 +65,12 @@ jobs:
         run: zig build
 
       - name: Test dns
-        run: zig test src/dns.zig
+        run: zig test src/dns.zig --test-filter dns.test.
 
       - name: Test requests + har
-        run: zig test src/har.zig
+        run: |
+          zig test src/requests.zig --test-filter requests.test.
+          zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
         run: zig build test-c
@@ -78,32 +80,33 @@ jobs:
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |
-          zig test src/rt.zig
-          zig test src/hold.zig
-          zig test src/http_wire.zig
-          zig test src/jsonfmt.zig
-          zig test src/http_server.zig
-          zig test src/shutdown.zig
-          zig test src/compat.zig
-          zig test src/sys.zig -lc
-          zig test src/cli.zig
-          zig test src/log.zig -lc
+          zig test src/rt.zig --test-filter rt.test.
+          zig test src/fuzz.zig --test-filter fuzz.test.
+          zig test src/hold.zig --test-filter hold.test.
+          zig test src/http_wire.zig --test-filter http_wire.test.
+          zig test src/jsonfmt.zig --test-filter jsonfmt.test.
+          zig test src/http_server.zig --test-filter http_server.test.
+          zig test src/shutdown.zig --test-filter shutdown.test.
+          zig test src/compat.zig --test-filter compat.test.
+          zig test src/sys.zig -lc --test-filter sys.test.
+          zig test src/cli.zig --test-filter cli.test.
+          zig test src/log.zig -lc --test-filter log.test.
 
       - name: Test intercept
-        run: zig test src/intercept.zig
+        run: zig test src/intercept.zig --test-filter intercept.test.
 
       - name: Test search
-        run: zig test src/search.zig
+        run: zig test src/search.zig --test-filter search.test.
 
       - name: Test clipboard
-        run: zig test src/clipboard.zig
+        run: zig test src/clipboard.zig --test-filter clipboard.test.
 
       - name: Test subprocess, child, share, tunnel
         run: |
-          zig test src/subprocess.zig
-          zig test src/child.zig
-          zig test src/share.zig
-          zig test src/tunnel.zig
+          zig test src/subprocess.zig --test-filter subprocess.test.
+          zig test src/child.zig --test-filter child.test.
+          zig test src/share.zig --test-filter share.test.
+          zig test src/tunnel.zig --test-filter tunnel.test.
 
       - name: Install NSS tools
         run: |
@@ -137,6 +140,10 @@ jobs:
           export PATH="$(pwd)/.venv/bin:$PATH"
           zig test tests/integration.zig
 
+      - name: Show what uses ports 80 and 443
+        if: failure()
+        run: sudo ss -tanp '( sport = :80 or sport = :443 )'
+
   macos:
     needs: changes
     if: ${{ always() && needs.changes.outputs.code != 'false' }}
@@ -156,10 +163,12 @@ jobs:
         run: zig build
 
       - name: Test dns
-        run: zig test src/dns.zig
+        run: zig test src/dns.zig --test-filter dns.test.
 
       - name: Test requests + har
-        run: zig test src/har.zig
+        run: |
+          zig test src/requests.zig --test-filter requests.test.
+          zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
         run: zig build test-c
@@ -169,32 +178,33 @@ jobs:
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |
-          zig test src/rt.zig
-          zig test src/hold.zig
-          zig test src/http_wire.zig
-          zig test src/jsonfmt.zig
-          zig test src/http_server.zig
-          zig test src/shutdown.zig
-          zig test src/compat.zig
-          zig test src/sys.zig -lc
-          zig test src/cli.zig
-          zig test src/log.zig -lc
+          zig test src/rt.zig --test-filter rt.test.
+          zig test src/fuzz.zig --test-filter fuzz.test.
+          zig test src/hold.zig --test-filter hold.test.
+          zig test src/http_wire.zig --test-filter http_wire.test.
+          zig test src/jsonfmt.zig --test-filter jsonfmt.test.
+          zig test src/http_server.zig --test-filter http_server.test.
+          zig test src/shutdown.zig --test-filter shutdown.test.
+          zig test src/compat.zig --test-filter compat.test.
+          zig test src/sys.zig -lc --test-filter sys.test.
+          zig test src/cli.zig --test-filter cli.test.
+          zig test src/log.zig -lc --test-filter log.test.
 
       - name: Test intercept
-        run: zig test src/intercept.zig
+        run: zig test src/intercept.zig --test-filter intercept.test.
 
       - name: Test search
-        run: zig test src/search.zig
+        run: zig test src/search.zig --test-filter search.test.
 
       - name: Test clipboard
-        run: zig test src/clipboard.zig
+        run: zig test src/clipboard.zig --test-filter clipboard.test.
 
       - name: Test subprocess, child, share, tunnel
         run: |
-          zig test src/subprocess.zig
-          zig test src/child.zig
-          zig test src/share.zig
-          zig test src/tunnel.zig
+          zig test src/subprocess.zig --test-filter subprocess.test.
+          zig test src/child.zig --test-filter child.test.
+          zig test src/share.zig --test-filter share.test.
+          zig test src/tunnel.zig --test-filter tunnel.test.
 
       - name: Test install/uninstall
         run: zig test tests/install.zig
@@ -229,10 +239,12 @@ jobs:
         run: zig build
 
       - name: Test dns
-        run: zig test src/dns.zig
+        run: zig test src/dns.zig --test-filter dns.test.
 
       - name: Test requests + har
-        run: zig test src/har.zig
+        run: |
+          zig test src/requests.zig --test-filter requests.test.
+          zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
         run: zig build test-c
@@ -242,32 +254,33 @@ jobs:
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |
-          zig test src/rt.zig
-          zig test src/hold.zig
-          zig test src/http_wire.zig
-          zig test src/jsonfmt.zig
-          zig test src/http_server.zig
-          zig test src/shutdown.zig
-          zig test src/compat.zig
-          zig test src/sys.zig -lc
-          zig test src/cli.zig
-          zig test src/log.zig -lc
+          zig test src/rt.zig --test-filter rt.test.
+          zig test src/fuzz.zig --test-filter fuzz.test.
+          zig test src/hold.zig --test-filter hold.test.
+          zig test src/http_wire.zig --test-filter http_wire.test.
+          zig test src/jsonfmt.zig --test-filter jsonfmt.test.
+          zig test src/http_server.zig --test-filter http_server.test.
+          zig test src/shutdown.zig --test-filter shutdown.test.
+          zig test src/compat.zig --test-filter compat.test.
+          zig test src/sys.zig -lc --test-filter sys.test.
+          zig test src/cli.zig --test-filter cli.test.
+          zig test src/log.zig -lc --test-filter log.test.
 
       - name: Test intercept
-        run: zig test src/intercept.zig
+        run: zig test src/intercept.zig --test-filter intercept.test.
 
       - name: Test search
-        run: zig test src/search.zig
+        run: zig test src/search.zig --test-filter search.test.
 
       - name: Test clipboard
-        run: zig test src/clipboard.zig
+        run: zig test src/clipboard.zig --test-filter clipboard.test.
 
       - name: Test subprocess, child, share, tunnel
         run: |
-          zig test src/subprocess.zig
-          zig test src/child.zig
-          zig test src/share.zig
-          zig test src/tunnel.zig
+          zig test src/subprocess.zig --test-filter subprocess.test.
+          zig test src/child.zig --test-filter child.test.
+          zig test src/share.zig --test-filter share.test.
+          zig test src/tunnel.zig --test-filter tunnel.test.
 
       - name: Test install/uninstall
         run: zig test tests/install.zig

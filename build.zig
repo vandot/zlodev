@@ -44,11 +44,12 @@ pub fn build(b: *std.Build) void {
     configureModule(b, exe.root_module, deps, target, optimize, true);
 
     // proxy.zig, cert.zig and share_probe.zig import translate-c modules, so their tests
-    // need the build graph. The share probe test target filters to its own tests.
+    // need the build graph. The filters keep imported modules' tests out;
+    // client_tls.zig has no target of its own.
     const test_step = b.step("test-c", "Run tests for modules that import BoringSSL headers");
     for ([_]struct { []const u8, []const []const u8 }{
-        .{ "src/proxy.zig", &.{} },
-        .{ "src/cert.zig", &.{} },
+        .{ "src/proxy.zig", &.{ "proxy.test.", "client_tls.test." } },
+        .{ "src/cert.zig", &.{"cert.test."} },
         .{ "src/share_probe.zig", &.{"share_probe: "} },
     }) |entry| {
         const path, const filters = entry;
