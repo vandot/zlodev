@@ -32,7 +32,7 @@ pub const Hold = struct {
     }
 
     pub fn finishRequest(self: Hold, entry: *const requests.Entry, duration_ms: u64) void {
-        requests.finishEntry(self.id, entry.status, duration_ms, entry.getRespHeaders(), entry.getRespBody());
+        requests.finishFrom(self.id, entry, duration_ms);
     }
 
     pub fn finishResponse(self: Hold, duration_ms: u64) void {
