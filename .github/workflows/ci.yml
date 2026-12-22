@@ -140,6 +140,10 @@ jobs:
           export PATH="$(pwd)/.venv/bin:$PATH"
           zig test tests/integration.zig
 
+      - name: Show what uses ports 80 and 443
+        if: failure()
+        run: sudo ss -tanp '( sport = :80 or sport = :443 )'
+
   macos:
     needs: changes
     if: ${{ always() && needs.changes.outputs.code != 'false' }}

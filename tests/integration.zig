@@ -171,6 +171,8 @@ test "local mode: mDNS smoke test" {
     // Poll — if mDNS doesn't work (Linux CI), skip gracefully
     pollUrl(health_url, 30_000, true) catch |e| {
         if (e == error.PollTimeout) {
+            // Only a missing name is a reason to skip, not a zlodev that didn't start.
+            try pollUrl("https://127.0.0.1/.zlodev/health", 2_000, true);
             std.debug.print("mDNS not available, skipping local mode test\n", .{});
             return error.SkipZigTest;
         }

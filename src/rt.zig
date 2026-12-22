@@ -61,12 +61,15 @@ pub fn acquireWorkerSlot(counter: *std.atomic.Value(u32), max: u32, running: *co
     return false;
 }
 
-test "milliTimestamp is wall clock and monotone enough" {
-    const a = milliTimestamp();
-    sleepMs(5);
-    const b = milliTimestamp();
-    try std.testing.expect(a > 1_700_000_000_000); // after 2023-11
-    try std.testing.expect(b - a >= 4);
+test "milliTimestamp is wall clock" {
+    try std.testing.expect(milliTimestamp() > 1_700_000_000_000); // after 2023-11
+}
+
+test "sleepMs waits" {
+    // Not milliTimestamp: the wall clock can be adjusted during the sleep.
+    const start = std.Io.Timestamp.now(io(), .awake).toMilliseconds();
+    sleepMs(50);
+    try std.testing.expect(std.Io.Timestamp.now(io(), .awake).toMilliseconds() - start >= 25);
 }
 
 test "timestamp seconds matches millis" {
