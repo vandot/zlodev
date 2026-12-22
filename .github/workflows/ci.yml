@@ -61,8 +61,28 @@ jobs:
         with:
           version: 0.17.1
 
+      # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
+      # Baseline CPU: runners differ, and the libraries move between them.
+      - name: Restore BoringSSL
+        id: boringssl
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .boringssl
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+
+      - name: Build BoringSSL
+        if: steps.boringssl.outputs.cache-hit != 'true'
+        run: zig build boringssl --prefix .boringssl -Dcpu=baseline
+
+      - name: Save BoringSSL
+        if: steps.boringssl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .boringssl
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+
       - name: Build
-        run: zig build
+        run: zig build -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test dns
         run: zig test src/dns.zig --test-filter dns.test.
@@ -73,10 +93,10 @@ jobs:
           zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
-        run: zig build test-c
+        run: zig build test-c -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test TUI
-        run: zig build test-tui
+        run: zig build test-tui -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |
@@ -159,8 +179,28 @@ jobs:
         with:
           version: 0.17.1
 
+      # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
+      # Baseline CPU: runners differ, and the libraries move between them.
+      - name: Restore BoringSSL
+        id: boringssl
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .boringssl
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+
+      - name: Build BoringSSL
+        if: steps.boringssl.outputs.cache-hit != 'true'
+        run: zig build boringssl --prefix .boringssl -Dcpu=baseline
+
+      - name: Save BoringSSL
+        if: steps.boringssl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .boringssl
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+
       - name: Build
-        run: zig build
+        run: zig build -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test dns
         run: zig test src/dns.zig --test-filter dns.test.
@@ -171,10 +211,10 @@ jobs:
           zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
-        run: zig build test-c
+        run: zig build test-c -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test TUI
-        run: zig build test-tui
+        run: zig build test-tui -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |
@@ -235,8 +275,28 @@ jobs:
         with:
           version: 0.17.1
 
+      # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
+      # Baseline CPU: runners differ, and the libraries move between them.
+      - name: Restore BoringSSL
+        id: boringssl
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .boringssl
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+
+      - name: Build BoringSSL
+        if: steps.boringssl.outputs.cache-hit != 'true'
+        run: zig build boringssl --prefix .boringssl -Dcpu=baseline
+
+      - name: Save BoringSSL
+        if: steps.boringssl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .boringssl
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+
       - name: Build
-        run: zig build
+        run: zig build -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test dns
         run: zig test src/dns.zig --test-filter dns.test.
@@ -247,10 +307,10 @@ jobs:
           zig test src/har.zig --test-filter har.test.
 
       - name: Test proxy + cert
-        run: zig build test-c
+        run: zig build test-c -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test TUI
-        run: zig build test-tui
+        run: zig build test-tui -Dboringssl-lib-dir=.boringssl/lib
 
       - name: Test runtime, hold, wire, json, http server, shutdown, compat
         run: |

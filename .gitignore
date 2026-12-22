@@ -3,6 +3,7 @@
 zig-out/
 zig-cache/
 zig-pkg/
+.boringssl/
 
 # macOS
 .DS_Store
