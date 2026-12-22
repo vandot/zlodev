@@ -35,7 +35,8 @@ const EditState = struct {
     field: EditField = .method,
     hold: ?requests.EditableHold = null,
     // Editable buffers
-    method_buf: [7]u8 = @splat(0),
+    // Same size as Entry.method: PROPFIND and friends are longer than the usual verbs.
+    method_buf: [16]u8 = @splat(0),
     method_len: usize = 0,
     path_buf: [512]u8 = @splat(0),
     path_len: usize = 0,
@@ -1949,9 +1950,15 @@ fn routeColor(route_index: u8) vaxis.Color {
 /// Each character uses a comptime grapheme slice, so no dangling stack references.
 fn writeAscii(win: vaxis.Window, x: u16, y: u16, text: []const u8, style: vaxis.Style) void {
     if (y >= win.height) return;
-    for (text, 0..) |ch, i| {
-        const col = x +| @as(u16, @intCast(i));
+    var c1 = false; // inside a UTF-8 encoded C1 control (U+0080..U+009F)
+    for (text, 0..) |byte, i| {
+        const col = x +| @as(u16, @intCast(@min(i, std.math.maxInt(u16))));
         if (col >= win.width) break;
+        // Captured traffic is untrusted: a raw ESC here would let a request drive the
+        // terminal (set the clipboard, retitle, move the cursor).
+        const lead = byte == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] < 0xa0;
+        const ch = if (byte < 0x20 or byte == 0x7f or lead or c1) '.' else byte;
+        c1 = lead;
         win.writeCell(@intCast(col), @intCast(y), .{
             .char = .{ .grapheme = grapheme(ch), .width = 1 },
             .style = style,
@@ -2918,4 +2925,106 @@ test "tui: keys ignored until accepting input" {
     try std.testing.expectEqual(KeyResult.none, handleKey(&st, pk('q')));
     _ = handleKey(&st, pk('?'));
     try std.testing.expect(!st.show_help);
+}
+
+test "tui: editor opens a method longer than seven characters" {
+    requests.clearAll();
+    defer requests.clearAll();
+    var e: requests.Entry = .{ .status = 207 };
+    @memcpy(e.method[0..8], "PROPFIND");
+    e.method_len = 8;
+    requests.push(e);
+    var sums: [requests.max_entries]requests.Summary = undefined;
+    const n = requests.getSummaries(&sums);
+    try std.testing.expect(n == 1);
+    var es = EditState{};
+    try std.testing.expect(es.openForReplay(std.testing.allocator, sums[0].id));
+}
+
+test "tui: control bytes never reach the terminal" {
+    var ts = try TestScreen.init(80, 5);
+    defer ts.deinit();
+    const sum = testSummary("GET", "/\x1b]52;c;cHduZWQ=\x07", 200);
+    drawRequestLine(ts.window(), 0, &sum, false, .clock);
+    try std.testing.expect(!ts.hasText("\x1b"));
+}
+
+test "tui: fuzz drawing, editing and keys with captured garbage" {
+    const fuzz = @import("fuzz.zig");
+    const alloc = std.testing.allocator;
+    var f = fuzz.Fuzzer.init();
+    requests.clearAll();
+    defer {
+        if (intercept.isEnabled()) intercept.toggle();
+        requests.clearAll();
+    }
+    const sums = try testSummaries();
+    defer alloc.free(sums);
+    const st = try alloc.create(TuiState);
+    defer alloc.destroy(st);
+    st.* = testState(sums);
+    const e = try alloc.create(requests.Entry);
+    defer alloc.destroy(e);
+    const es = try alloc.create(EditState);
+    defer alloc.destroy(es);
+
+    for (0..400) |_| {
+        e.* = .{ .status = f.prng.random().int(u16), .duration_ms = f.upTo(1 << 40), .resp_intercepted = f.chance(3), .error_len = @intCast(f.upTo(160)) };
+        e.method_len = @intCast(f.upTo(e.method.len));
+        f.bytes(e.method[0..e.method_len]);
+        e.path_len = @intCast(f.upTo(e.path.len));
+        f.bytes(e.path[0..e.path_len]);
+        e.req_headers_len = @intCast(f.upTo(e.req_headers.len));
+        f.bytes(e.req_headers[0..e.req_headers_len]);
+        e.resp_headers_len = @intCast(f.upTo(e.resp_headers.len));
+        f.bytes(e.resp_headers[0..e.resp_headers_len]);
+        e.req_body_len = @intCast(f.upTo(if (f.chance(10)) e.req_body.len else 200));
+        f.bytes(e.req_body[0..e.req_body_len]);
+        e.resp_body_len = @intCast(f.upTo(if (f.chance(10)) e.resp_body.len else 200));
+        f.bytes(e.resp_body[0..e.resp_body_len]);
+        requests.push(e.*);
+
+        var ts = try TestScreen.init(@intCast(1 + f.upTo(130)), @intCast(1 + f.upTo(40)));
+        defer ts.deinit();
+        const win = ts.window();
+
+        const id = requests.EntryId{ .slot = 0, .generation = 1 };
+        if (f.chance(2))
+            es.loadFromEntry(alloc, e, .{ .id = id, .phase = .request }, false)
+        else
+            es.loadResponseFromEntry(alloc, e, .{ .id = id, .phase = .response_held });
+        for (0..30) |_| {
+            switch (f.upTo(10)) {
+                0, 1 => es.insertChar('x'),
+                2 => if (es.isMultiline()) es.insertNewline(),
+                3 => es.deleteBack(),
+                4 => es.deleteForward(),
+                5 => es.nextField(),
+                6 => es.prevField(),
+                7 => es.moveUp(),
+                8 => es.moveDown(),
+                else => es.cursor = f.upTo(es.activeLen()),
+            }
+            try std.testing.expect(es.cursor <= es.activeLen() and es.activeLen() <= es.activeCap());
+        }
+
+        var scroll = f.upTo(3000);
+        const view = f.upTo(2);
+        if (view == 0) drawEdit(win, es);
+        if (view == 1) drawDetail(alloc, win, e, 0, 1, false, &scroll, false, true);
+        if (view == 2) drawRequestLine(win, 0, &requests.Summary.of(e), true, f.pick(TimeMode, std.enums.values(TimeMode)));
+        for (0..win.height) |row| for (0..win.width) |col| {
+            const cell = ts.screen.readCell(@intCast(col), @intCast(row)) orelse continue;
+            for (cell.char.grapheme) |b| try std.testing.expect(b >= 0x20 and b != 0x7f);
+        };
+
+        refreshFrame(st);
+        for (0..10) |_| {
+            const specials = [_]u21{ vaxis.Key.escape, vaxis.Key.enter, vaxis.Key.backspace, vaxis.Key.tab, vaxis.Key.up, vaxis.Key.down, vaxis.Key.left, vaxis.Key.right, vaxis.Key.page_up, vaxis.Key.page_down, vaxis.Key.delete, vaxis.Key.home, vaxis.Key.end };
+            const ch: [1]u8 = .{@intCast(0x20 + f.upTo(0x5e))};
+            // No modifiers: Ctrl+S would send a real replay.
+            _ = handleKey(st, if (f.chance(3)) nk(f.pick(u21, &specials)) else .{ .codepoint = ch[0], .text = &ch });
+            if (f.chance(4)) refreshFrame(st);
+        }
+    }
 }
