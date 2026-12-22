@@ -17,6 +17,13 @@ pub fn build(b: *std.Build) void {
     const crypto_lib = buildCrypto(b, boringssl, target, optimize);
     const ssl_lib = buildSSL(b, boringssl, target, optimize);
 
+    // CI keeps the finished libraries between runs: Zig's own cache misses after every
+    // fresh checkout, and compiling them takes minutes.
+    const boringssl_step = b.step("boringssl", "Build only the BoringSSL libraries, for -Dboringssl-lib-dir");
+    boringssl_step.dependOn(&b.addInstallArtifact(crypto_lib, .{}).step);
+    boringssl_step.dependOn(&b.addInstallArtifact(ssl_lib, .{}).step);
+    const boringssl_lib_dir = b.option([]const u8, "boringssl-lib-dir", "Link BoringSSL libraries built by the `boringssl` step instead of compiling them");
+
     const strip = b.option(bool, "strip", "Strip debug info from the binary") orelse (optimize != .debug);
 
     const exe = b.addExecutable(.{
@@ -39,6 +46,7 @@ pub fn build(b: *std.Build) void {
         .boringssl = boringssl,
         .crypto_lib = crypto_lib,
         .ssl_lib = ssl_lib,
+        .boringssl_lib_dir = boringssl_lib_dir,
         .vaxis = vaxis,
     };
     configureModule(b, exe.root_module, deps, target, optimize, true);
@@ -95,6 +103,7 @@ const Deps = struct {
     boringssl: *std.Build.Dependency,
     crypto_lib: *std.Build.Step.Compile,
     ssl_lib: *std.Build.Step.Compile,
+    boringssl_lib_dir: ?[]const u8,
     vaxis: *std.Build.Dependency,
 };
 
@@ -111,8 +120,12 @@ fn configureModule(
     // Zig 0.17 removed @cImport; translate BoringSSL headers in the build graph.
     addBoringSslHeaders(b, mod, deps.boringssl, target, optimize);
     if (with_vaxis) mod.addImport("vaxis", deps.vaxis.module("vaxis"));
-    mod.linkLibrary(deps.crypto_lib);
-    mod.linkLibrary(deps.ssl_lib);
+    for ([_]*std.Build.Step.Compile{ deps.crypto_lib, deps.ssl_lib }) |lib| {
+        if (deps.boringssl_lib_dir) |dir| {
+            mod.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ dir, lib.out_filename }) });
+        } else mod.linkLibrary(lib);
+    }
+    if (deps.boringssl_lib_dir != null) mod.link_libcpp = true;
     mod.addIncludePath(deps.boringssl.path("include"));
     if (target.result.os.tag == .windows) {
         mod.linkSystemLibrary("ws2_32", .{});

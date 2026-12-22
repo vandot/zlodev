@@ -37,6 +37,8 @@ zig test tests/install.zig           # run install/uninstall tests
 zig test tests/integration.zig       # run integration tests (needs running zlodev + httpbin, see CI)
 ```
 
+CI builds BoringSSL once (`zig build boringssl --prefix .boringssl -Dcpu=baseline`), caches it by `build.zig` + `build.zig.zon` hash and links it with `-Dboringssl-lib-dir=.boringssl/lib`; without the option (local, release) it is compiled from source.
+
 No `zig build test` step. Tests run per-file w/ `zig test src/<file>.zig`, except `proxy.zig`, `cert.zig` and `share_probe.zig`, which need translated BoringSSL headers → run via `zig build test-c` (each root filtered to its own tests; `client_tls.zig` runs with proxy); `tui.zig` (needs vaxis + proxy) → `zig build test-tui` (runs only tests named `tui: …`). Without a filter a file also runs tests of its imports; CI adds `--test-filter <file>.test.`, so a new file with tests needs its own CI step. RSA keys are shared in tests (`testServerKey` in proxy.zig, three rotating keys behind `generateRsaKey` in cert.zig): generating one takes seconds in Debug.
 
 ## Architecture
