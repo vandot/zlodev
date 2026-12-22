@@ -367,7 +367,10 @@ fn doInstall(allocator: std.mem.Allocator, full_domain: []const u8, local: bool,
     // Install DNS (not needed in .local mode — mDNS handles resolution)
     if (!local) {
         const probe = dns.systemProbe();
-        try dns.install(allocator, probe.ip, probe.port, tld);
+        dns.install(allocator, probe.ip, probe.port, tld) catch |e| {
+            std.debug.print("certificates are installed, but DNS setup failed: run 'zlodev install --dns' to finish\n", .{});
+            return e;
+        };
     }
 }
 
