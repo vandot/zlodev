@@ -8,6 +8,7 @@ on:
       - 'src/**'
       - 'build.zig'
       - 'build.zig.zon'
+      - '.zig-version'
       - 'tests/**'
       - '.github/workflows/**'
   # No paths filter here: linux/macos/windows are required checks on main, and
@@ -15,6 +16,8 @@ on:
   # never merge. The `changes` job below skips them instead (a skipped job
   # counts as passing) when a PR touches only the website or docs.
   pull_request:
+  # zig-deps.yml starts CI this way on the PRs it opens.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -41,7 +44,7 @@ jobs:
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -qE '^(src/|tests/|build\.zig$|build\.zig\.zon$|\.github/workflows/)'; then
+          if git diff --name-only "$BASE_SHA" "$HEAD_SHA" | grep -qE '^(src/|tests/|build\.zig$|build\.zig\.zon$|\.zig-version$|\.github/workflows/)'; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -56,10 +59,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Read Zig version
+        id: zig
+        shell: bash
+        run: echo "version=$(tr -d '\r\n' < .zig-version)" >> "$GITHUB_OUTPUT"
+
       - name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.17.1
+          version: ${{ steps.zig.outputs.version }}
 
       # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
       # Baseline CPU: runners differ, and the libraries move between them.
@@ -69,7 +77,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build BoringSSL
         if: steps.boringssl.outputs.cache-hit != 'true'
@@ -80,7 +88,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build
         run: zig build '-Dboringssl-lib-dir=.boringssl/lib'
@@ -175,10 +183,15 @@ jobs:
       - name: Set HostName to match LocalHostName
         run: sudo scutil --set HostName "$(scutil --get LocalHostName)"
 
+      - name: Read Zig version
+        id: zig
+        shell: bash
+        run: echo "version=$(tr -d '\r\n' < .zig-version)" >> "$GITHUB_OUTPUT"
+
       - name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.17.1
+          version: ${{ steps.zig.outputs.version }}
 
       # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
       # Baseline CPU: runners differ, and the libraries move between them.
@@ -188,7 +201,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build BoringSSL
         if: steps.boringssl.outputs.cache-hit != 'true'
@@ -199,7 +212,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build
         run: zig build '-Dboringssl-lib-dir=.boringssl/lib'
@@ -272,10 +285,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Read Zig version
+        id: zig
+        shell: bash
+        run: echo "version=$(tr -d '\r\n' < .zig-version)" >> "$GITHUB_OUTPUT"
+
       - name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.17.1
+          version: ${{ steps.zig.outputs.version }}
 
       # Zig recompiles BoringSSL after every fresh checkout, whatever its cache holds.
       # Baseline CPU: runners differ, and the libraries move between them.
@@ -285,7 +303,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build BoringSSL
         if: steps.boringssl.outputs.cache-hit != 'true'
@@ -296,7 +314,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .boringssl
-          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig0.17.1-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          key: boringssl-${{ runner.os }}-${{ runner.arch }}-zig${{ steps.zig.outputs.version }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
 
       - name: Build
         run: zig build '-Dboringssl-lib-dir=.boringssl/lib'

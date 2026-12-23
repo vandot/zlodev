@@ -30,10 +30,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Read Zig version
+        id: zig
+        shell: bash
+        run: echo "version=$(tr -d '\r\n' < .zig-version)" >> "$GITHUB_OUTPUT"
+
       - name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.17.1
+          version: ${{ steps.zig.outputs.version }}
 
       - name: Get version from tag
         id: version

@@ -1,0 +1,96 @@
+name: Zig dependencies
+
+# Dependabot and Renovate don't read build.zig.zon. Once a month, open one PR
+# for each dependency with newer commits, and one for a new Zig release. An open PR is left alone, so fixes
+# pushed to it are safe; close it to get a fresh one on the next run.
+#
+# Needs Settings > Actions > General > "Allow GitHub Actions to create and
+# approve pull requests".
+on:
+  schedule:
+    - cron: '0 4 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: zig-deps
+
+jobs:
+  list:
+    if: github.repository == 'vandot/zlodev'
+    runs-on: ubuntu-24.04
+    outputs:
+      deps: ${{ steps.list.outputs.deps }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: List dependencies
+        id: list
+        run: |
+          deps=$(python3 .github/scripts/update-zig-dep.py --list)
+          echo "deps=$deps" >> "$GITHUB_OUTPUT"
+
+  update:
+    needs: list
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # push the update branch
+      pull-requests: write # open the PR
+      actions: write # start CI on the branch
+    strategy:
+      fail-fast: false
+      matrix:
+        dep: ${{ fromJSON(needs.list.outputs.deps) }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEP: ${{ matrix.dep }}
+      BRANCH: deps/${{ matrix.dep }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+
+      - name: Look for an open PR
+        id: open
+        run: |
+          url=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // ""')
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          if [ -n "$url" ]; then echo "::notice::$DEP already has an open PR: $url"; fi
+
+      - name: Read Zig version
+        id: zig
+        shell: bash
+        run: echo "version=$(tr -d '\r\n' < .zig-version)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Zig
+        if: steps.open.outputs.url == '' && matrix.dep != 'zig'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.zig.outputs.version }}
+          use-cache: false
+
+      - name: Update
+        if: steps.open.outputs.url == ''
+        id: update
+        run: python3 .github/scripts/update-zig-dep.py "$DEP"
+
+      - name: Open PR
+        if: steps.update.outputs.changed == 'true'
+        env:
+          NEW: ${{ steps.update.outputs.new }}
+          CHANGES: ${{ steps.update.outputs.changes }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add build.zig build.zig.zon .zig-version
+          git commit -m "Update $DEP to $NEW"
+          git push --force origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" --label dependencies \
+            --title "Update $DEP to $NEW" \
+            --body "Changes: $CHANGES"
+          # A PR opened with the workflow token doesn't start CI by itself.
+          gh workflow run ci.yml --ref "$BRANCH"
