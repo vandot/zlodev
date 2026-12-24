@@ -10,8 +10,8 @@
             .hash = "vaxis-0.6.0-BWNV_G8gDgCNWI48cFKWal2NROjTRQXumw3ssMDeD6jt",
         },
         .boringssl = .{
-            .url = "git+https://github.com/google/boringssl.git#3dc4b63808921e914a3fb1fa61869abc3938781b",
-            .hash = "N-V-__8AAOmbgA5EZOl7Ab5SwaV3OYkpkxc8qGL5-G75QWBM",
+            .url = "git+https://github.com/google/boringssl.git#887a56d68bdec6e6b5c7e50d8039aa0a6b958a68",
+            .hash = "N-V-__8AALnTcg5H49Id477eJyt894EMjp23GJskd2OEm3K9",
         },
     },
     .fingerprint = 0xcaceda0a3c621528,
