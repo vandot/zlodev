@@ -6,8 +6,8 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .vaxis = .{
-            .url = "git+https://github.com/rockorager/libvaxis.git#267a946a4522e7a566077ac04466b70f4668158c",
-            .hash = "vaxis-0.6.0-BWNV_N3KFQDnyDwBXTwIh3mguLb5DdxTDSJ9QXNadm5B",
+            .url = "git+https://github.com/rockorager/libvaxis.git#aee19bee20fd9f2ab71847ae3cf88c899a84f04f",
+            .hash = "vaxis-0.6.0-BWNV_OXMFwCZh4yHjQrLq0eEQvuNXCpaIZvyANc1yddF",
         },
         .boringssl = .{
             .url = "git+https://github.com/google/boringssl.git#887a56d68bdec6e6b5c7e50d8039aa0a6b958a68",
